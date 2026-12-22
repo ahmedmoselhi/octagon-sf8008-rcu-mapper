@@ -1,0 +1,1 @@
+{"version": 2, "layout": "service", "files": {"/etc/sf8008-remote-mapper.py": {"existed": true}, "/etc/sf8008-start.py": {"existed": false}, "/etc/init.d/sf8008-ir": {"existed": true}, "/etc/sf8008-keymap.py": {"existed": true}, "/etc/rc3.d/S99sf8008-ir": {"existed": true}}, "rc_local_hook": false}

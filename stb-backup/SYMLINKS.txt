@@ -1,0 +1,2 @@
+# Live symlinks on the STB (10.22.104.61)
+/etc/rc3.d/S99sf8008-ir -> ../init.d/sf8008-ir

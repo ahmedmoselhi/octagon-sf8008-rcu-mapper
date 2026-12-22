@@ -1,0 +1,184 @@
+{
+  "version": 1,
+  "bindings": {
+    "POWER": {
+      "scan": "0x05FA14EB",
+      "action": "POWER"
+    },
+    "UP": {
+      "scan": "0x05FA03FC",
+      "action": "UP"
+    },
+    "DOWN": {
+      "scan": "0x05FA02FD",
+      "action": "DOWN"
+    },
+    "LEFT": {
+      "scan": "0x05FA0EF1",
+      "action": "LEFT"
+    },
+    "RIGHT": {
+      "scan": "0x05FA1AE5",
+      "action": "RIGHT"
+    },
+    "OK": {
+      "scan": "0x05FA07F8",
+      "action": "OK"
+    },
+    "EXIT": {
+      "scan": "0x05FA13EC",
+      "action": "EXIT"
+    },
+    "MENU": {
+      "scan": "0x05FA00FF",
+      "action": "MENU"
+    },
+    "MUTE": {
+      "scan": "0x05FA1CE3",
+      "action": "MUTE"
+    },
+    "VOL_UP": {
+      "scan": "0x05FA41BE",
+      "action": "VOL_UP"
+    },
+    "VOL_DOWN": {
+      "scan": "0x05FA42BD",
+      "action": "VOL_DOWN"
+    },
+    "CH_UP": {
+      "scan": "0x05FAEF10",
+      "action": "CH_UP"
+    },
+    "CH_DOWN": {
+      "scan": "0x05FAEE11",
+      "action": "CH_DOWN"
+    },
+    "0": {
+      "scan": "0x05FA12ED",
+      "action": "0"
+    },
+    "1": {
+      "scan": "0x05FA09F6",
+      "action": "1"
+    },
+    "2": {
+      "scan": "0x05FA1DE2",
+      "action": "2"
+    },
+    "3": {
+      "scan": "0x05FA1FE0",
+      "action": "3"
+    },
+    "4": {
+      "scan": "0x05FA0DF2",
+      "action": "4"
+    },
+    "5": {
+      "scan": "0x05FA19E6",
+      "action": "5"
+    },
+    "6": {
+      "scan": "0x05FA1BE4",
+      "action": "6"
+    },
+    "7": {
+      "scan": "0x05FA11EE",
+      "action": "7"
+    },
+    "8": {
+      "scan": "0x05FA15EA",
+      "action": "8"
+    },
+    "9": {
+      "scan": "0x05FA17E8",
+      "action": "9"
+    },
+    "RED": {
+      "scan": "0x05FA10EF",
+      "action": "RED"
+    },
+    "GREEN": {
+      "scan": "0x05FA16E9",
+      "action": "GREEN"
+    },
+    "YELLOW": {
+      "scan": "0x05FA05FA",
+      "action": "YELLOW"
+    },
+    "BLUE": {
+      "scan": "0x05FA629D",
+      "action": "BLUE"
+    },
+    "INFO": {
+      "scan": "0x05FA1EE1",
+      "action": "INFO"
+    },
+    "RECALL": {
+      "scan": "0x05FA01FE",
+      "action": "RECALL"
+    },
+    "EPG": {
+      "scan": "0x05FA639C",
+      "action": "EPG"
+    },
+    "TXT": {
+      "scan": "0x05FAEA15",
+      "action": "TXT"
+    },
+    "SUBTITLE": {
+      "scan": "0x05FA4DB2",
+      "action": "SUBTITLE"
+    },
+    "TV_RADIO": {
+      "scan": "0x05FA5DA2",
+      "action": "TV_RADIO"
+    },
+    "FAV": {
+      "scan": "0x05FA43BC",
+      "action": "FAV"
+    },
+    "PLAY": {
+      "scan": "0x05FA50AF",
+      "action": "PLAY_PAUSE"
+    },
+    "PAUSE": {
+      "scan": "0x05FA0AF5",
+      "action": "PLAY_PAUSE"
+    },
+    "RECORD": {
+      "scan": "0x05FA48B7",
+      "action": "RECORD"
+    },
+    "FAST_FORWARD": {
+      "scan": "0x05FA53AC",
+      "action": "FAST_FORWARD"
+    },
+    "AUDIO": {
+      "scan": "0x05FA54AB",
+      "action": "AUDIO"
+    },
+    "CONTEXT": {
+      "scan": "0x05FA4CB3",
+      "action": "OPERATION"
+    },
+    "F1": {
+      "scan": "0x05FA4FB0",
+      "action": "RAW:0x69"
+    },
+    "F2": {
+      "scan": "0x05FA57A8",
+      "action": "RAW:0x70"
+    },
+    "F3": {
+      "scan": "0x05FA08F7",
+      "action": "RAW:0x71"
+    },
+    "F4": {
+      "scan": "0x05FA18E7",
+      "action": "RAW:0x72"
+    }
+  },
+  "native_actions": {
+    "OPERATION": "WEB:option"
+  }
+}

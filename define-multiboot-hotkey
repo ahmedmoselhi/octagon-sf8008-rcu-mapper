@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+from __future__ import print_function
+
+import fcntl
+import os
+import select
+import struct
+import subprocess
+import time
+
+INPUT_PATH = "/dev/input/event0"
+APP_PATH = "/usr/local/define-multiboot/define-multiboot"
+# Raw MSC_SCAN frame of the F1 key on the SF RCU 04, as reported by
+# define-multiboot-keycodes: EV type=4 code=4 value=0x05FA4FB0.
+# The receiver never delivers an EV_KEY code for F1, so match the scan.
+HOTKEY_SCANS = (0x05FA4FB0,)
+HOTKEY_COOLDOWN = 1.0
+LOG_PATH = "/tmp/define-multiboot-hotkey.log"
+EVIOCGRAB = 0x40044590
+
+
+def log(message):
+    try:
+        with open(LOG_PATH, "a") as handle:
+            handle.write("%s %s\n" % (
+                time.strftime("%Y-%m-%d %H:%M:%S"), message))
+    except IOError:
+        pass
+
+
+def main():
+    event_format = "llHHI"
+    event_size = struct.calcsize(event_format)
+    child = None
+    last_trigger = 0.0
+
+    while True:
+        if child is not None and child.poll() is not None:
+            log("APP_EXIT RC=%s" % child.returncode)
+            child = None
+
+        try:
+            fd = os.open(INPUT_PATH, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as error:
+            log("INPUT_OPEN_FAILED %s" % error)
+            time.sleep(5)
+            continue
+
+        grabbed = False
+        try:
+            while True:
+                ready, _, _ = select.select([fd], [], [], 1)
+                if not ready:
+                    if child is not None and child.poll() is not None:
+                        log("APP_EXIT RC=%s" % child.returncode)
+                        child = None
+                    continue
+                data = os.read(fd, event_size * 32)
+                for offset in range(
+                        0, len(data) - event_size + 1, event_size):
+                    _, _, event_type, code, value = struct.unpack(
+                        event_format,
+                        data[offset:offset + event_size])
+                    if event_type != 4 or code != 4:
+                        continue
+                    scan = value & 0xFFFFFFFF
+                    if scan not in HOTKEY_SCANS:
+                        continue
+                    now = time.time()
+                    if now - last_trigger < HOTKEY_COOLDOWN:
+                        continue
+                    last_trigger = now
+                    # The receiver sends the raw scan for press, repeat and
+                    # release, so the cooldown debounces one physical press.
+                    # Grab the input device so the key is not forwarded to
+                    # whatever is running in the background, then launch and
+                    # release the grab after a short delay.
+                    if not grabbed:
+                        try:
+                            fcntl.ioctl(fd, EVIOCGRAB, 1)
+                            grabbed = True
+                            log("HOTKEY_GRABBED SCAN=%08x" % scan)
+                        except OSError as error:
+                            log("HOTKEY_GRAB_FAILED %s" % error)
+                    if child is None and os.path.isfile(APP_PATH):
+                        log("HOTKEY_TRIGGER SCAN=%08x" % scan)
+                        child = subprocess.Popen(
+                            [APP_PATH, "--hotkey"],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            close_fds=True)
+                        # Keep repeats away from Define while the new
+                        # process opens event0 and starts its grab
+                        # retry loop.
+                        time.sleep(0.25)
+                        if grabbed:
+                            try:
+                                fcntl.ioctl(fd, EVIOCGRAB, 0)
+                            except OSError:
+                                pass
+                            grabbed = False
+        except (OSError, select.error) as error:
+            log("INPUT_READ_FAILED %s" % error)
+            time.sleep(1)
+        finally:
+            if grabbed:
+                try:
+                    fcntl.ioctl(fd, EVIOCGRAB, 0)
+                except OSError:
+                    pass
+            os.close(fd)
+
+
+if __name__ == "__main__":
+    main()
