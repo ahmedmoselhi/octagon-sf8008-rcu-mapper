@@ -24,7 +24,7 @@ start_service()
                 # which invalidates an already open event descriptor. Wait for
                 # the GUI to be running, then let the driver settle.
                 i=0
-                while [ $i -lt 120 ] && ! pidof XI18N_OBJSs >/dev/null 2>&1; do
+                while [ $i -lt 120 ] && ! pidof XI18N_OBJSs >/dev/null 2>&1 && ! pidof bianbiang >/dev/null 2>&1; do
                         sleep 1
                         i=$((i+1))
                 done
