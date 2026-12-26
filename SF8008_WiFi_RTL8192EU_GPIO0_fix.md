@@ -1,7 +1,7 @@
 # SF8008 / Sungate Titan internal WiFi fix (RTL8192EU, GPIO0 power enable)
 
-Applies to: Define 7.0 / Enigma2 images on the Octagon SF8008 family and
-Sungate Titan rebrands (HiSilicon Hi3798MV200, kernel 4.4.176).
+Applies to: Define 7.0 / DefinePack / Sungate images on the Octagon SF8008
+family and Sungate Titan rebrands (HiSilicon Hi3798MV200, kernel 4.4.176).
 
 ## Summary
 
@@ -68,8 +68,11 @@ this board. Prefer reading the current value and OR-ing bit 0:
 
 ## Permanent fix
 
-Edit `rc.local` in the target rootfs (do it from another running slot, or
-directly on the target).
+To apply this directly on the currently running fresh image by copy/paste over
+Telnet (together with the RCU mapper and `rc.local` insertion), follow
+[`FRESH_IMAGE_INSTALL.md`](FRESH_IMAGE_INSTALL.md).
+
+To edit `rc.local` in a target rootfs from another running slot, proceed here.
 
 1. Find the target rootfs partition, e.g.:
    ```sh

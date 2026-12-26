@@ -2,6 +2,14 @@
 
 The Python script runs on the STB and uses only the Python 3 standard library. It learns the IR signal for each physical button and translates it to an action understood by the Sungate/Novaler interface. The original Novaler remote remains usable.
 
+## Fresh image installation
+
+On a freshly flashed image, install the mapper files from the PC by copying and
+pasting their base64 text into the STB's root Telnet shell, then run the
+install commands. See [`FRESH_IMAGE_INSTALL.md`](FRESH_IMAGE_INSTALL.md) for
+the full step-by-step procedure, including the RTL8192EU WiFi GPIO0 fix. No
+HTTP server or `wget` is used.
+
 ## Quick start
 
 The script was also placed on the STB at `/tmp/sf8008_remote_mapper.py`. Run these commands in the STB's root Telnet shell.

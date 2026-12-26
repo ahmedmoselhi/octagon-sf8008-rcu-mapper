@@ -22,6 +22,10 @@ mapper:
 
 See [`SF8008_mapper_guide.md`](SF8008_mapper_guide.md) for the full user guide.
 
+For a freshly flashed image, see
+[`FRESH_IMAGE_INSTALL.md`](FRESH_IMAGE_INSTALL.md) for the complete PC-to-STB
+copy/paste procedure (RCU mapper + WiFi GPIO0 fix, no HTTP server).
+
 ## Files
 
 | File | Installed on STB at | Purpose |
@@ -32,10 +36,11 @@ See [`SF8008_mapper_guide.md`](SF8008_mapper_guide.md) for the full user guide.
 | `sf8008-ir` | `/etc/init.d/sf8008-ir` (+ `/etc/rc3.d/S99sf8008-ir`) | Boot service: waits for GUI, settles 20 s, starts the mapper |
 | `sf8008-start.py` | `/etc/sf8008-start.py` | Small exec launcher used by the init service |
 | `sf8008-remote-mapper.install.json` | `/etc/sf8008-remote-mapper.install.json` | Install manifest (`version: 2, layout: "service"`) |
-| `rc.local.sf8008` | `/etc/rc.local` | Boot hook that runs the keymap binder |
+| `rc.local.sf8008` | `/etc/rc.local` | Boot hook: runs the keymap binder and powers the RTL8192EU WiFi (GPIO0) |
 | `define-multiboot-hotkey` | `/usr/local/define-multiboot/define-multiboot-hotkey` | Optional F1 hotkey daemon for `define-multiboot` (triggered by F1 raw scan `0x05FA4FB0`) |
 | `define-multiboot-hotkey.init` | `/etc/init.d/define-multiboot-hotkey` | Init script for the optional hotkey daemon |
 | `SF8008_mapper_guide.md` | - | User guide |
+| `FRESH_IMAGE_INSTALL.md` | - | Fresh image install from PC to STB via Telnet copy/paste |
 
 `stb-backup/` is an exact path-preserving snapshot of every live file used by
 the mapper on the STB (with `SHA256SUMS` and `SYMLINKS.txt`).
@@ -44,6 +49,16 @@ kept for reference.
 
 ## Install
 
+### Freshly flashed image (PC to STB copy/paste)
+
+Follow [`FRESH_IMAGE_INSTALL.md`](FRESH_IMAGE_INSTALL.md). It copies
+`sf8008_remote_mapper.py` and `sf8008-remote-map.json` from the PC by pasting
+base64 text into the STB's root Telnet shell, runs `install`, and adds the
+RTL8192EU WiFi GPIO0 fix to `/etc/rc.local`. No HTTP/Python server or `wget`
+is needed.
+
+### Existing mapper installation
+
 Run on the STB (root shell). `install` detects the layout and sets up the
 service, start script, keymap binder and `rc.local` hook automatically:
 
@@ -51,10 +66,9 @@ service, start script, keymap binder and `rc.local` hook automatically:
 python3 /etc/sf8008-remote-mapper.py install
 ```
 
-On a freshly flashed image, copy the files to the STB first (the mapper itself
-is self-contained; `install` writes the service, launcher and keymap binder).
-The init service waits for the GUI process and then 20 s before starting the
-mapper, so wait about a minute after boot before using the remote.
+The init service waits for the GUI process (`XI18N_OBJSs` or `bianbiang`) and
+then 20 s before starting the mapper, so wait about a minute after boot before
+using the remote.
 
 Useful commands:
 
