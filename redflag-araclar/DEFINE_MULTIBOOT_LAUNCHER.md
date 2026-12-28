@@ -51,7 +51,8 @@ Plugin directory: `redflag-araclar/define-multiboot/`
 define-multiboot/
 ├── plugin.json   # rfekl manifest (format=redflag-eklenti, schema=1)
 ├── run.sh        # exec /usr/local/define-multiboot/define-multiboot-guard --hotkey
-└── icon.png      # menu icon
+├── icon.png      # menu icon
+└── en.json       # optional English description translation
 ```
 
 `plugin.json`:
@@ -119,13 +120,14 @@ binary
 put redflag-araclar/define-multiboot/plugin.json plugin.json
 put redflag-araclar/define-multiboot/run.sh run.sh
 put redflag-araclar/define-multiboot/icon.png icon.png
+put redflag-araclar/define-multiboot/en.json en.json
 bye
 FTP
 
 # permissions
 { echo "root"; sleep 1; echo "root"; sleep 1;
   echo "chmod 755 /data/redflag/araclar/plugins/define-multiboot/run.sh";
-  echo "chmod 644 /data/redflag/araclar/plugins/define-multiboot/plugin.json /data/redflag/araclar/plugins/define-multiboot/icon.png";
+  echo "chmod 644 /data/redflag/araclar/plugins/define-multiboot/plugin.json /data/redflag/araclar/plugins/define-multiboot/icon.png /data/redflag/araclar/plugins/define-multiboot/en.json";
   echo "ls -la /data/redflag/araclar/plugins/define-multiboot/";
   echo "exit"; sleep 1; } | nc -w 5 "$STB_IP" 23
 ```
