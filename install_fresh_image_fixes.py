@@ -1190,11 +1190,11 @@ def check_mapper():
     else:
         try:
             obj = json.loads(m.decode("utf-8"))
-            learned = obj.get("learned", {})
-            if not isinstance(learned, dict) or len(learned) == 0:
-                issues.append("map has no learned codes: %s" % MAP_DST)
+            bindings = obj.get("bindings") or obj.get("learned") or {}
+            if not isinstance(bindings, dict) or len(bindings) == 0:
+                issues.append("map has no learned bindings: %s" % MAP_DST)
             else:
-                log(OK, "map ok: %s learned_codes=%d" % (MAP_DST, len(learned)))
+                log(OK, "map ok: %s bindings=%d" % (MAP_DST, len(bindings)))
         except Exception as e:
             issues.append("invalid map json %s: %s" % (MAP_DST, e))
     for p in [START_DST, KEYMAP_DST, INIT_DST]:
@@ -1230,7 +1230,8 @@ def apply_mapper():
     if existing_map:
         try:
             obj = json.loads(existing_map.decode("utf-8"))
-            if isinstance(obj.get("learned", {}), dict) and len(obj.get("learned", {})) > 0:
+            bnd = obj.get("bindings") or obj.get("learned") or {}
+            if isinstance(bnd, dict) and len(bnd) > 0:
                 had_learned = True
         except Exception:
             had_learned = False
@@ -1255,7 +1256,8 @@ def apply_mapper():
     if post_map:
         try:
             obj = json.loads(post_map.decode("utf-8"))
-            post_has_learned = isinstance(obj.get("learned", {}), dict) and len(obj.get("learned", {})) > 0
+            bnd = obj.get("bindings") or obj.get("learned") or {}
+            post_has_learned = isinstance(bnd, dict) and len(bnd) > 0
         except Exception:
             post_has_learned = False
     if not post_has_learned:
@@ -1263,6 +1265,9 @@ def apply_mapper():
         restore = existing_map if had_learned else embedded_map
         write_bytes_atomic(MAP_DST, restore, 0o644)
         log(APPLY, "restored learned map after install: %s" % MAP_DST)
+        # restart mapper so it loads the restored map
+        cmd("sh", "-c", "kill $(cat /var/run/sf8008-remote-mapper.pid 2>/dev/null) 2>/dev/null; /etc/init.d/sf8008-ir start >/dev/null 2>&1 || true", timeout=15)
+        log(APPLY, "restarted sf8008-ir after map restore")
     if not os.path.exists(MAPPER_DST):
         return False, "installer did not create %s" % MAPPER_DST
     return True, "mapper installed"
