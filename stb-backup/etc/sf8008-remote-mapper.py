@@ -77,7 +77,7 @@ NEW_EXEC = (
 LOCK = "/tmp/sf8008-bridge.lock"
 # The GUI ignores translated frames for about 0.2 s after a raw frame, so
 # hold events briefly before feeding them to the router.
-TRANSLATE_DELAY = 0.35
+TRANSLATE_DELAY = 0.15
 EVENT = struct.Struct("@llHHi")
 EV_KEY, EV_MSC, MSC_SCAN = 1, 4, 4
 SYNTHETIC_KEY = 467

@@ -86,7 +86,7 @@ python3 /etc/sf8008-remote-mapper.py uninstall
 ## Behavior notes
 
 - The GUI ignores translated frames for ~0.2 s after a raw frame, so the
-  mapper holds input events for 0.35 s (`TRANSLATE_DELAY`) in GUI mode. Apps
+  mapper holds input events for 0.15 s (`TRANSLATE_DELAY`) in GUI mode. Apps
   read the `EV_KEY` path directly through the kernel keymap, so they respond
   without that delay.
 - Duplicate presses within 150 ms are debounced, and only one native scan is
