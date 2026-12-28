@@ -1562,16 +1562,314 @@ FIXES = [
     ("dmb-plugin", "Define MultiBoot RedFlag Araçlar launcher plugin", check_dmb_plugin, apply_dmb_plugin),
     ("rfekl-english", "RedFlag Araçlar English language/menu patch", check_rfekl_english, apply_rfekl_english),
 ]
+FIX_IDS = [f[0] for f in FIXES]
 
-def main():
-    ap = argparse.ArgumentParser(description="Install/check SF8008 fresh-image fixes (safe, idempotent).")
-    ap.add_argument("--check", action="store_true", help="check only, make no changes (default)")
-    ap.add_argument("--apply", action="store_true", help="apply fixes that are needed (after checks)")
-    ap.add_argument("--only", default="", help="comma-separated fix ids: mapper,wifi,dmb-plugin,rfekl-english")
-    args = ap.parse_args()
-    if args.apply and args.check:
-        print("Use either --check or --apply, not both.", file=sys.stderr)
+# ---------------------------------------------------------------------------
+# Remote (telnet) execution from PC -> STB
+# ---------------------------------------------------------------------------
+def _telnet_connect(host, port, user, password, timeout=15):
+    import socket
+    sock = socket.create_connection((host, int(port)), timeout=timeout)
+    sock.settimeout(timeout)
+    buf = b""
+    def read_until(markers, t=timeout):
+        nonlocal buf
+        end = time.time() + t
+        while time.time() < end:
+            for m in markers:
+                if m in buf:
+                    i = buf.find(m) + len(m)
+                    out, buf = buf[:i], buf[i:]
+                    return out
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                continue
+            if not chunk:
+                break
+            buf += chunk
+        out, buf = buf, b""
+        return out
+    def send(s):
+        data = s if isinstance(s, bytes) else s.encode("utf-8")
+        sock.sendall(data)
+    read_until([b"login:", b"Login:"], t=timeout)
+    send(user + "\n")
+    read_until([b"Password:", b"password:"], t=timeout)
+    send(password + "\n")
+    # wait for prompt
+    read_until([b"# ", b"$ ", b"~ #"], t=timeout)
+    return sock, buf, read_until, send
+
+def run_remote(args):
+    host = args.stb_ip
+    port = args.stb_port
+    user = args.stb_user
+    password = args.stb_pass
+    log(OK, "connecting to STB %s:%s as %s" % (host, port, user))
+    try:
+        sock, _buf, read_until, send = _telnet_connect(host, port, user, password, timeout=args.timeout)
+    except Exception as e:
+        log(FAIL, "telnet connect failed: %s" % e)
         return 2
+
+    marker = "__RFEKL_DONE_%d__" % int(time.time())
+    script_path = "/tmp/install_fresh_image_fixes.py"
+    # upload self as base64
+    self_data = open(os.path.abspath(__file__), "rb").read()
+    b64 = base64.b64encode(self_data).decode()
+    log(OK, "uploading installer (%d bytes) to %s" % (len(self_data), script_path))
+    send("rm -f %s.b64 %s\n" % (script_path, script_path))
+    read_until([b"# ", b"$ "], t=10)
+    chunk = 3000
+    for i in range(0, len(b64), chunk):
+        send("printf '%s' >> %s.b64\n" % (b64[i:i+chunk], script_path))
+        read_until([b"# ", b"$ "], t=30)
+        if i % (chunk * 20) == 0:
+            print("  upload %d/%d" % (i, len(b64)))
+    send("base64 -d %s.b64 > %s && chmod 755 %s && echo __UPLOAD_OK__\n" % (script_path, script_path, script_path))
+    out = read_until([b"__UPLOAD_OK__", b"# ", b"$ "], t=60)
+    if b"__UPLOAD_OK__" not in out:
+        log(FAIL, "upload failed")
+        try: sock.close()
+        except Exception: pass
+        return 2
+    read_until([b"# ", b"$ "], t=10)
+
+    # build remote command
+    remote_args = []
+    remote_args.append("--apply" if args.apply else "--check")
+    if args.only:
+        remote_args.append("--only")
+        remote_args.append(args.only)
+    elif args.all:
+        remote_args.append("--only")
+        remote_args.append(",".join(FIX_IDS))
+    cmdline = "python3 %s %s; echo %s:$?" % (script_path, " ".join(remote_args), marker)
+    log(OK, "running on STB: %s" % cmdline)
+    send(cmdline + "\n")
+
+    # stream output
+    buf = b""
+    rc = 0
+    end = time.time() + max(120, args.timeout)
+    while time.time() < end:
+        try:
+            chunkb = sock.recv(4096)
+        except Exception:
+            time.sleep(0.1)
+            continue
+        if not chunkb:
+            break
+        buf += chunkb
+        # print completed lines
+        while b"\n" in buf:
+            line, buf = buf.split(b"\n", 1)
+            text = line.decode("utf-8", "replace").rstrip("\r")
+            if marker in text:
+                # extract rc
+                try:
+                    rc = int(text.split(marker + ":")[-1].strip().split()[0])
+                except Exception:
+                    rc = 0
+                print(text.replace(marker + ":" + str(rc), "").rstrip())
+                try: sock.close()
+                except Exception: pass
+                return rc
+            # skip echoed command
+            if text.strip() == cmdline.strip():
+                continue
+            print(text)
+    try: sock.close()
+    except Exception: pass
+    log(FAIL, "remote command timed out")
+    return 2
+
+# ---------------------------------------------------------------------------
+# GUI (tkinter)
+# ---------------------------------------------------------------------------
+def run_gui(initial_args):
+    try:
+        import tkinter as tk
+        from tkinter import ttk, messagebox
+    except Exception as e:
+        print("GUI unavailable (%s). Use --check/--apply CLI options." % e, file=sys.stderr)
+        return 2
+
+    root = tk.Tk()
+    root.title("SF8008 Fresh Image Fixes")
+    root.geometry("920x700")
+
+    frm = ttk.Frame(root, padding=10)
+    frm.pack(fill="both", expand=True)
+
+    # STB connection
+    conn = ttk.LabelFrame(frm, text="Target (leave IP empty to run locally on this machine/STB)", padding=8)
+    conn.pack(fill="x")
+    ttk.Label(conn, text="STB IP:").grid(row=0, column=0, sticky="w")
+    ip_var = tk.StringVar(value=initial_args.stb_ip or "")
+    ttk.Entry(conn, textvariable=ip_var, width=20).grid(row=0, column=1, sticky="w", padx=4)
+    ttk.Label(conn, text="User:").grid(row=0, column=2, sticky="w")
+    user_var = tk.StringVar(value=initial_args.stb_user)
+    ttk.Entry(conn, textvariable=user_var, width=10).grid(row=0, column=3, sticky="w", padx=4)
+    ttk.Label(conn, text="Password:").grid(row=0, column=4, sticky="w")
+    pass_var = tk.StringVar(value=initial_args.stb_pass)
+    ttk.Entry(conn, textvariable=pass_var, width=10, show="*").grid(row=0, column=5, sticky="w", padx=4)
+    ttk.Label(conn, text="Port:").grid(row=0, column=6, sticky="w")
+    port_var = tk.StringVar(value=str(initial_args.stb_port))
+    ttk.Entry(conn, textvariable=port_var, width=6).grid(row=0, column=7, sticky="w", padx=4)
+
+    # Fixes
+    fixesf = ttk.LabelFrame(frm, text="Fixes (checks run before apply)", padding=8)
+    fixesf.pack(fill="x", pady=8)
+    vars_by_id = {}
+    for fid, name, _c, _a in FIXES:
+        v = tk.BooleanVar(value=True)
+        vars_by_id[fid] = v
+        ttk.Checkbutton(fixesf, text="%s — %s" % (fid, name), variable=v).pack(anchor="w")
+
+    btns = ttk.Frame(frm)
+    btns.pack(fill="x", pady=4)
+
+    out = tk.Text(frm, height=28, wrap="word")
+    out.pack(fill="both", expand=True)
+    out.insert("end", "Select fixes, then Check or Apply.\nCheck is safe (no changes). Apply runs checks before each fix.\n\n")
+
+    status = {"running": False}
+
+    def append(line):
+        out.insert("end", line + "\n")
+        out.see("end")
+        root.update_idletasks()
+
+    def selected_ids():
+        return [fid for fid, _n, _c, _a in FIXES if vars_by_id[fid].get()]
+
+    def run_action(apply_mode):
+        if status["running"]:
+            return
+        sel = selected_ids()
+        if not sel:
+            messagebox.showwarning("No fixes selected", "Select at least one fix.")
+            return
+        status["running"] = True
+        out.delete("1.0", "end")
+        mode = "--apply" if apply_mode else "--check"
+        ip = ip_var.get().strip()
+        append("== %s %s ==" % (mode, ",".join(sel)))
+        append("")
+
+        def worker():
+            rc = 0
+            try:
+                if ip:
+                    # remote
+                    class A: pass
+                    a = A()
+                    a.stb_ip = ip
+                    a.stb_user = user_var.get().strip() or "root"
+                    a.stb_pass = pass_var.get()
+                    a.stb_port = int(port_var.get().strip() or "23")
+                    a.apply = apply_mode
+                    a.check = not apply_mode
+                    a.only = ",".join(sel)
+                    a.all = False
+                    a.timeout = 300
+                    # capture stdout
+                    import io, contextlib
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                        try:
+                            rc = run_remote(a)
+                        except Exception as e:
+                            print("ERROR:", e)
+                            rc = 2
+                    for line in buf.getvalue().splitlines():
+                        root.after(0, append, line)
+                else:
+                    # local
+                    import io, contextlib
+                    class A: pass
+                    a = A()
+                    a.stb_ip = ""
+                    a.apply = apply_mode
+                    a.check = not apply_mode
+                    a.only = ",".join(sel)
+                    a.all = False
+                    a.gui = False
+                    a.stb_user = "root"; a.stb_pass = "root"; a.stb_port = 23; a.timeout=300
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                        try:
+                            rc = run_local(a)
+                        except Exception as e:
+                            print("ERROR:", e)
+                            rc = 2
+                    for line in buf.getvalue().splitlines():
+                        root.after(0, append, line)
+            finally:
+                root.after(0, append, "")
+                root.after(0, append, "== exit code: %s ==" % rc)
+                root.after(0, lambda: status.__setitem__("running", False))
+
+        import threading
+        threading.Thread(target=worker, daemon=True).start()
+
+    ttk.Button(btns, text="Check selected", command=lambda: run_action(False)).pack(side="left", padx=4)
+    ttk.Button(btns, text="Apply selected", command=lambda: run_action(True)).pack(side="left", padx=4)
+    ttk.Button(btns, text="Select all", command=lambda: [v.set(True) for v in vars_by_id.values()]).pack(side="left", padx=4)
+    ttk.Button(btns, text="Select none", command=lambda: [v.set(False) for v in vars_by_id.values()]).pack(side="left", padx=4)
+    ttk.Button(btns, text="Quit", command=root.destroy).pack(side="right", padx=4)
+
+    root.mainloop()
+    return 0
+
+# ---------------------------------------------------------------------------
+# Interactive text menu
+# ---------------------------------------------------------------------------
+def run_menu(args):
+    selected = set(FIX_IDS)
+    while True:
+        print("")
+        print("SF8008 Fresh Image Fixes")
+        print("Target: %s" % (args.stb_ip if args.stb_ip else "local"))
+        print("Mode:   %s" % ("APPLY" if args.apply else "CHECK"))
+        for i, (fid, name, _c, _a) in enumerate(FIXES, 1):
+            mark = "x" if fid in selected else " "
+            print("  [%s] %d. %s  (%s)" % (mark, i, fid, name))
+        print("  [a] all  [n] none  [c] check  [p] apply  [g] gui  [q] quit")
+        try:
+            choice = input("> ").strip().lower()
+        except EOFError:
+            return 0
+        if choice == "q":
+            return 0
+        if choice == "a":
+            selected = set(FIX_IDS); continue
+        if choice == "n":
+            selected = set(); continue
+        if choice == "g":
+            return run_gui(args)
+        if choice in ("c", "p"):
+            args.apply = (choice == "p")
+            args.check = not args.apply
+            args.only = ",".join([fid for fid, *_ in FIXES if fid in selected])
+            if not args.only:
+                print("No fixes selected.")
+                continue
+            if args.stb_ip:
+                return run_remote(args)
+            return run_local(args)
+        if choice.isdigit():
+            idx = int(choice) - 1
+            if 0 <= idx < len(FIXES):
+                fid = FIXES[idx][0]
+                if fid in selected: selected.remove(fid)
+                else: selected.add(fid)
+            continue
+        print("Unknown choice")
+
+def run_local(args):
     mode_apply = args.apply
     selected = [s.strip() for s in args.only.split(",") if s.strip()] if args.only else [f[0] for f in FIXES]
 
@@ -1633,6 +1931,36 @@ def main():
     if not mode_apply and any(s == "needs-fix" for _, s, _ in results):
         print("\nRun with --apply to apply needed fixes.")
     return rc
+
+def main():
+    ap = argparse.ArgumentParser(description="Install/check SF8008 fresh-image fixes (safe, idempotent).")
+    ap.add_argument("--check", action="store_true", help="check only, make no changes (default)")
+    ap.add_argument("--apply", action="store_true", help="apply fixes that are needed (after checks)")
+    ap.add_argument("--all", action="store_true", help="select all fixes (default when --only not set)")
+    ap.add_argument("--only", default="", help="comma-separated fix ids: mapper,wifi,dmb-plugin,rfekl-english")
+    ap.add_argument("--gui", action="store_true", help="open GUI chooser (tkinter)")
+    ap.add_argument("--menu", action="store_true", help="interactive text menu")
+    ap.add_argument("--stb-ip", default=os.environ.get("STB_IP", ""), help="remote STB IP (run over telnet). If omitted, runs locally.")
+    ap.add_argument("--stb-user", default=os.environ.get("STB_USER", "root"), help="remote STB telnet user")
+    ap.add_argument("--stb-pass", default=os.environ.get("STB_PASS", "root"), help="remote STB telnet password")
+    ap.add_argument("--stb-port", type=int, default=int(os.environ.get("STB_PORT", "23")), help="remote STB telnet port")
+    ap.add_argument("--timeout", type=int, default=300, help="remote command timeout seconds")
+    args = ap.parse_args()
+    if args.apply and args.check:
+        print("Use either --check or --apply, not both.", file=sys.stderr)
+        return 2
+    if not args.only and args.all:
+        args.only = ",".join(FIX_IDS)
+
+    if args.gui:
+        return run_gui(args)
+    if args.menu or (not args.apply and not args.check and not args.only and not args.stb_ip and sys.stdin.isatty()):
+        # interactive menu only when no explicit action was requested
+        if args.menu or (not args.apply and not args.check and not args.only and not args.all):
+            return run_menu(args)
+    if args.stb_ip:
+        return run_remote(args)
+    return run_local(args)
 
 if __name__ == "__main__":
     sys.exit(main())
