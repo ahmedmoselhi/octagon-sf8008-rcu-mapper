@@ -1571,35 +1571,40 @@ def _telnet_connect(host, port, user, password, timeout=15):
     import socket
     sock = socket.create_connection((host, int(port)), timeout=timeout)
     sock.settimeout(timeout)
-    buf = b""
+    state = {"buf": b""}
     def read_until(markers, t=timeout):
-        nonlocal buf
         end = time.time() + t
         while time.time() < end:
             for m in markers:
-                if m in buf:
-                    i = buf.find(m) + len(m)
-                    out, buf = buf[:i], buf[i:]
+                if m in state["buf"]:
+                    i = state["buf"].find(m) + len(m)
+                    out = state["buf"][:i]
+                    state["buf"] = state["buf"][i:]
                     return out
             try:
                 chunk = sock.recv(4096)
-            except socket.timeout:
+            except _socket.timeout:
                 continue
             if not chunk:
                 break
-            buf += chunk
-        out, buf = buf, b""
+            state["buf"] += chunk
+        out = state["buf"]
+        state["buf"] = b""
         return out
     def send(s):
         data = s if isinstance(s, bytes) else s.encode("utf-8")
         sock.sendall(data)
+    def drain():
+        b = state["buf"]
+        state["buf"] = b""
+        return b
     read_until([b"login:", b"Login:"], t=timeout)
     send(user + "\n")
     read_until([b"Password:", b"password:"], t=timeout)
     send(password + "\n")
     # wait for prompt
     read_until([b"# ", b"$ ", b"~ #"], t=timeout)
-    return sock, buf, read_until, send
+    return sock, state, read_until, send, drain
 
 def run_remote(args):
     host = args.stb_ip
@@ -1608,7 +1613,7 @@ def run_remote(args):
     password = args.stb_pass
     log(OK, "connecting to STB %s:%s as %s" % (host, port, user))
     try:
-        sock, _buf, read_until, send = _telnet_connect(host, port, user, password, timeout=args.timeout)
+        sock, _state, read_until, send, drain = _telnet_connect(host, port, user, password, timeout=args.timeout)
     except Exception as e:
         log(FAIL, "telnet connect failed: %s" % e)
         return 2
@@ -1649,40 +1654,53 @@ def run_remote(args):
     log(OK, "running on STB: %s" % cmdline)
     send(cmdline + "\n")
 
-    # stream output
-    buf = b""
+    # stream output (include any bytes left in telnet buffer)
+    import socket as _socket
+    buf = drain()
     rc = 0
     end = time.time() + max(120, args.timeout)
     while time.time() < end:
-        try:
-            chunkb = sock.recv(4096)
-        except Exception:
-            time.sleep(0.1)
-            continue
-        if not chunkb:
-            break
-        buf += chunkb
-        # print completed lines
         while b"\n" in buf:
             line, buf = buf.split(b"\n", 1)
             text = line.decode("utf-8", "replace").rstrip("\r")
+            if text.strip() == cmdline.strip():
+                continue
             if marker in text:
-                # extract rc
+                # ignore echoed command that contains marker
+                if cmdline.strip() in text.strip():
+                    continue
                 try:
                     rc = int(text.split(marker + ":")[-1].strip().split()[0])
                 except Exception:
                     rc = 0
-                print(text.replace(marker + ":" + str(rc), "").rstrip())
+                cleaned = text.replace(marker + ":" + str(rc), "").rstrip()
+                if cleaned:
+                    print(cleaned)
                 try: sock.close()
                 except Exception: pass
                 return rc
-            # skip echoed command
-            if text.strip() == cmdline.strip():
-                continue
             print(text)
+        try:
+            chunkb = sock.recv(4096)
+        except _socket.timeout:
+            continue
+        except Exception:
+            break
+        if not chunkb:
+            break
+        buf += chunkb
+    # flush remaining
+    if buf:
+        text = buf.decode("utf-8", "replace")
+        if marker in text:
+            try:
+                rc = int(text.split(marker + ":")[-1].strip().split()[0])
+            except Exception:
+                rc = 0
+        print(text.replace(marker, "").strip())
     try: sock.close()
     except Exception: pass
-    log(FAIL, "remote command timed out")
+    log(FAIL, "remote command timed out / incomplete")
     return 2
 
 # ---------------------------------------------------------------------------
