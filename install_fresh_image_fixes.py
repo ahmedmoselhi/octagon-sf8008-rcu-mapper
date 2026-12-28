@@ -1226,27 +1226,43 @@ def apply_mapper():
     if not have_cmd("python3"):
         return False, "python3 not found"
     existing_map = read_bytes(MAP_DST)
-    map_needs_write = True
+    had_learned = False
     if existing_map:
         try:
             obj = json.loads(existing_map.decode("utf-8"))
             if isinstance(obj.get("learned", {}), dict) and len(obj.get("learned", {})) > 0:
-                map_needs_write = False
+                had_learned = True
         except Exception:
-            map_needs_write = True
-    write_bytes_atomic(tmp_mapper, payload("MAPPER_PY"), 0o755)
-    if map_needs_write:
-        write_bytes_atomic(MAP_DST, payload("MAP_JSON"), 0o644)
-        log(APPLY, "wrote %s" % MAP_DST)
+            had_learned = False
+    embedded_map = payload("MAP_JSON")
+    # Write map before install (installer may need it) but only if missing/invalid.
+    if not had_learned:
+        write_bytes_atomic(MAP_DST, embedded_map, 0o644)
+        log(APPLY, "wrote %s (embedded learned map)" % MAP_DST)
     else:
         log(SKIP, "keeping existing learned map %s" % MAP_DST)
-    write_bytes_atomic(tmp_map, payload("MAP_JSON"), 0o644)
+    write_bytes_atomic(tmp_map, embedded_map, 0o644)
+    write_bytes_atomic(tmp_mapper, payload("MAPPER_PY"), 0o755)
     rc, out = cmd("python3", tmp_mapper, "install", timeout=60)
     if out:
         for line in out.strip().splitlines()[-20:]:
             print("  | " + line)
     if rc != 0:
         return False, "mapper install failed rc=%s" % rc
+    # Installer may overwrite the map; restore/preserve learned codes.
+    post_map = read_bytes(MAP_DST)
+    post_has_learned = False
+    if post_map:
+        try:
+            obj = json.loads(post_map.decode("utf-8"))
+            post_has_learned = isinstance(obj.get("learned", {}), dict) and len(obj.get("learned", {})) > 0
+        except Exception:
+            post_has_learned = False
+    if not post_has_learned:
+        # prefer original learned map if it existed, else embedded
+        restore = existing_map if had_learned else embedded_map
+        write_bytes_atomic(MAP_DST, restore, 0o644)
+        log(APPLY, "restored learned map after install: %s" % MAP_DST)
     if not os.path.exists(MAPPER_DST):
         return False, "installer did not create %s" % MAPPER_DST
     return True, "mapper installed"
