@@ -1,0 +1,91 @@
+#!/bin/sh
+
+APP=/usr/local/define-multiboot/define-multiboot-hotkey
+PIDFILE=/var/run/define-multiboot-hotkey.pid
+
+python_command()
+{
+    for PYTHON in python3 python; do
+        COMMAND="$(command -v "$PYTHON" 2>/dev/null)"
+        if [ -n "$COMMAND" ] && "$COMMAND" -c 'import sys; raise SystemExit(0 if sys.version_info >= (2, 7) else 1)' 2>/dev/null; then
+            echo "$COMMAND"
+            return 0
+        fi
+    done
+    return 1
+}
+
+running_pid()
+{
+    if [ -f "$PIDFILE" ]; then
+        PID="$(cat "$PIDFILE" 2>/dev/null)"
+        if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+            CMD="$(tr '\000' ' ' < "/proc/$PID/cmdline" 2>/dev/null)"
+            case "$CMD" in
+                *"$APP"*)
+                    echo "$PID"
+                    return 0
+                    ;;
+            esac
+        fi
+    fi
+
+    for CMDLINE in /proc/[0-9]*/cmdline; do
+        [ -r "$CMDLINE" ] || continue
+        CMD="$(tr '\000' ' ' < "$CMDLINE" 2>/dev/null)"
+        case "$CMD" in
+            *"$APP"*)
+                PID="${CMDLINE#/proc/}"
+                PID="${PID%/cmdline}"
+                echo "$PID"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+case "$1" in
+    start)
+        PID="$(running_pid)"
+        if [ -n "$PID" ]; then
+            echo "$PID" > "$PIDFILE"
+            exit 0
+        fi
+        [ -x "$APP" ] || exit 0
+        PYTHON="$(python_command)" || {
+            echo "Python 2.7 veya Python 3 bulunamadı"
+            exit 1
+        }
+        "$PYTHON" "$APP" >/dev/null 2>&1 &
+        PID=$!
+        echo "$PID" > "$PIDFILE"
+        ;;
+    stop)
+        PID="$(running_pid)"
+        if [ -n "$PID" ]; then
+            kill "$PID" 2>/dev/null
+        fi
+        rm -f "$PIDFILE"
+        ;;
+    restart)
+        "$0" stop
+        sleep 1
+        "$0" start
+        ;;
+    status)
+        PID="$(running_pid)"
+        if [ -n "$PID" ]; then
+            echo "Çalışıyor: PID $PID"
+            exit 0
+        fi
+        echo "Çalışmıyor"
+        exit 1
+        ;;
+    *)
+        echo "Kullanım: $0 {start|stop|restart|status}"
+        exit 1
+        ;;
+esac
+
+exit 0

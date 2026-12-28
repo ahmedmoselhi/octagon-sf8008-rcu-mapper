@@ -1,0 +1,283 @@
+#!/bin/sh
+PATH=/bin:/sbin
+export PATH
+
+mkdir -p /proc /sys /dev /tmp /run /mnt/external /newroot /boot
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+
+TRACE=/rfv2-bootstrap.log
+exec >>"$TRACE" 2>&1
+echo "===== RFV2 BOOTSTRAP START ====="
+echo "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+echo "stage=init-entered"
+echo "RFV2 bootstrap started" >/dev/console 2>/dev/null
+
+[ -x /sbin/mdev ] && echo /sbin/mdev > /proc/sys/kernel/hotplug 2>/dev/null
+[ -x /sbin/mdev ] && mdev -s
+
+# r105.30 earliest persistent diagnostic trace.
+# Discover the boot store structurally before config is read, so config-missing
+# and even wrong-bootstrap cases survive fallback/reboot.
+PERSIST_TRACE=/boot/.redflag/dmb-bootstrap-last.log
+PERSIST_READY=0
+DISCOVERED_BOOTDEV=''
+
+mount_boot_candidate() {
+    dev="$1"
+    [ -b "$dev" ] || return 1
+    line="$(/bin/busybox blkid "$dev" 2>/dev/null)"
+    echo "$line" | /bin/busybox grep -E 'TYPE="(vfat|fat|msdos)"' >/dev/null 2>&1 || return 1
+    umount /boot 2>/dev/null || true
+    mount "$dev" /boot 2>/dev/null || return 1
+    if [ -f /boot/STARTUP ] || [ -f /boot/STARTUP.redflag-selected ] || [ -f /boot/STARTUP.redflag-lastgood ]; then
+        DISCOVERED_BOOTDEV="$dev"
+        return 0
+    fi
+    umount /boot 2>/dev/null || true
+    return 1
+}
+
+discover_boot_store() {
+    # Current HiSilicon layouts expose the boot store as a small FAT partition,
+    # but no partition number or receiver name is assumed here.
+    for dev in /dev/mmcblk[0-9]*p[0-9]* /dev/sd[a-z][0-9]*; do
+        mount_boot_candidate "$dev" && return 0
+    done
+    return 1
+}
+
+persist_early_init() {
+    mkdir -p /boot 2>/dev/null || true
+    discover_boot_store || true
+    if [ -n "$DISCOVERED_BOOTDEV" ] && [ -d /boot ]; then
+        mkdir -p /boot/.redflag 2>/dev/null || true
+        if : >"$PERSIST_TRACE" 2>/dev/null; then
+            PERSIST_READY=1
+            {
+                echo "===== DMB r105.30 EARLY BOOTSTRAP TRACE ====="
+                echo "cmdline: $(cat /proc/cmdline 2>/dev/null)"
+                echo "discovered_bootdev=$DISCOVERED_BOOTDEV"
+                echo "stage=init-entered-persistent"
+            } >>"$PERSIST_TRACE"
+            sync
+        fi
+    fi
+}
+
+persist() {
+    echo "$*"
+    if [ "$PERSIST_READY" = "1" ]; then
+        echo "$*" >>"$PERSIST_TRACE" 2>/dev/null || true
+        sync
+    fi
+}
+
+persist_early_init
+persist "stage=config-search-start"
+
+CONFIG=/etc/redflag-bootstrap.conf
+[ -s "$CONFIG" ] || CONFIG=/redflag-bootstrap.conf
+if [ ! -s "$CONFIG" ]; then
+    persist "stage=config-missing"
+    echo "RFV2 bootstrap config missing" >/dev/console 2>/dev/null
+    sleep 3
+    echo 1 > /proc/sys/kernel/sysrq 2>/dev/null
+    sync
+    echo b > /proc/sysrq-trigger 2>/dev/null
+    while true; do sleep 60; done
+fi
+persist "stage=config-found path=$CONFIG"
+. "$CONFIG"
+
+# The config's bootdev is authoritative after load.  If early discovery mounted
+# the same boot store, keep it; otherwise remount the configured store.
+if [ -n "${bootdev:-}" ] && [ "$bootdev" != "$DISCOVERED_BOOTDEV" ]; then
+    umount /boot 2>/dev/null || true
+    mount "$bootdev" /boot 2>/dev/null || true
+    if [ -d /boot ]; then
+        mkdir -p /boot/.redflag 2>/dev/null || true
+        PERSIST_TRACE=/boot/.redflag/dmb-bootstrap-last.log
+        if [ "$PERSIST_READY" != "1" ]; then
+            : >"$PERSIST_TRACE" 2>/dev/null && PERSIST_READY=1
+        fi
+    fi
+fi
+persist "stage=config-loaded bootdev=$bootdev rootdev=$rootdev rootsubdir=$rootsubdir root_partuuid=${root_partuuid:-} root_uuid=${root_uuid:-}"
+
+# r105.22 persistent external-media resolver.
+resolve_by_partuuid() {
+    wanted="$1"
+    [ -n "$wanted" ] || return 1
+    for uevent in /sys/class/block/*/uevent; do
+        [ -f "$uevent" ] || continue
+        got="$(sed -n 's/^PARTUUID=//p' "$uevent" 2>/dev/null | head -n 1)"
+        [ "$got" = "$wanted" ] || continue
+        base="$(basename "$(dirname "$uevent")")"
+        [ -b "/dev/$base" ] && { echo "/dev/$base"; return 0; }
+    done
+    return 1
+}
+
+resolve_by_uuid() {
+    wanted="$1"
+    [ -n "$wanted" ] || return 1
+    for dev in /dev/sd[a-z][0-9]* /dev/mmcblk[1-9]p[0-9]*; do
+        [ -b "$dev" ] || continue
+        line="$(/bin/busybox blkid "$dev" 2>/dev/null)"
+        echo "$line" | /bin/busybox grep -F "UUID=\"$wanted\"" >/dev/null 2>&1 || continue
+        echo "$dev"
+        return 0
+    done
+    return 1
+}
+
+resolve_external() {
+    found=''
+    [ -n "$root_partuuid" ] && found="$(resolve_by_partuuid "$root_partuuid")"
+    [ -n "$found" ] || {
+        [ -n "$root_uuid" ] && found="$(resolve_by_uuid "$root_uuid")"
+    }
+    if [ -n "$found" ] && [ -b "$found" ]; then
+        echo "$found"
+        return 0
+    fi
+    if [ -z "$root_partuuid" ] && [ -z "$root_uuid" ] &&
+       [ -n "$rootdev_hint" ] && [ -b "$rootdev_hint" ]; then
+        echo "$rootdev_hint"
+        return 0
+    fi
+    return 1
+}
+
+
+hard_reboot() {
+    sync
+    echo 1 > /proc/sys/kernel/sysrq 2>/dev/null
+    echo b > /proc/sysrq-trigger 2>/dev/null
+    while true; do sleep 60; done
+}
+
+rollback() {
+    persist "stage=rollback reason=$1"
+    echo "RFV2 bootstrap failed: $1" >/dev/console 2>/dev/null
+    [ -d /boot ] || mkdir -p /boot 2>/dev/null
+    mountpoint -q /boot 2>/dev/null || mount "$bootdev" /boot 2>/dev/null || true
+    if [ -s /boot/STARTUP.redflag-lastgood ]; then
+        cp -f /boot/STARTUP.redflag-lastgood /boot/STARTUP
+        persist "stage=fallback-startup-restored"
+    else
+        persist "stage=fallback-startup-missing"
+    fi
+    if [ "$PERSIST_READY" = "1" ]; then
+        {
+            echo "===== FINAL STATE ====="
+            echo "partitions:"
+            cat /proc/partitions 2>/dev/null
+            echo "block:"
+            ls -la /sys/class/block 2>/dev/null
+        } >>"$PERSIST_TRACE" 2>/dev/null || true
+        sync
+    fi
+    sleep 3
+    hard_reboot
+}
+
+load_one() {
+    pattern="$1"
+    module="$(find /lib/modules -type f -name "$pattern" 2>/dev/null | head -n 1)"
+    if [ -n "$module" ]; then
+        echo "module=try path=$module"
+        /sbin/insmod "$module"
+        rc=$?
+        echo "module=result rc=$rc path=$module"
+    else
+        echo "module=missing pattern=$pattern"
+    fi
+}
+
+[ -n "$rootdev" ] || rollback missing-root-device
+[ -n "$rootsubdir" ] || rollback missing-root-subdir
+
+persist "stage=module-load-start"
+load_one 'ohci-platform.ko'
+load_one 'ehci-platform.ko'
+load_one 'xhci-plat-hcd.ko'
+[ -x /sbin/mdev ] && mdev -s
+persist "stage=module-load-done"
+echo "===== PROC PARTITIONS ====="
+cat /proc/partitions 2>/dev/null
+echo "===== SYS BLOCK ====="
+ls -la /sys/class/block 2>/dev/null
+echo "===== USB DEVICES ====="
+ls -la /sys/bus/usb/devices 2>/dev/null
+
+count=0
+rootdev_hint="${rootdev_hint:-$rootdev}"
+rootdev=''
+while [ "$count" -lt 20 ]; do
+    rootdev="$(resolve_external 2>/dev/null)"
+    [ -n "$rootdev" ] && [ -b "$rootdev" ] && break
+    sleep 1
+    [ -x /sbin/mdev ] && mdev -s
+    count=$((count + 1))
+    if [ $((count % 5)) -eq 0 ]; then
+        persist "stage=device-wait count=$count partuuid=$root_partuuid uuid=$root_uuid hint=$rootdev_hint"
+        cat /proc/partitions 2>/dev/null
+    fi
+done
+persist "stage=device-resolved count=$count rootdev=$rootdev partuuid=$root_partuuid uuid=$root_uuid hint=$rootdev_hint"
+[ -n "$rootdev" ] && [ -b "$rootdev" ] || rollback external-device-timeout
+
+persist "stage=external-mount-start rootdev=$rootdev"
+mount -t ext4 -o rw "$rootdev" /mnt/external 2>/dev/null || mount -o rw "$rootdev" /mnt/external 2>/dev/null || rollback external-mount-failed
+
+case "$rootsubdir" in
+    /*|*../*|../*|*/..|.. ) rollback unsafe-root-subdir ;;
+esac
+persist "stage=external-mounted rootdev=$rootdev rootsubdir=$rootsubdir"
+[ -d "/mnt/external/$rootsubdir" ] || rollback external-root-missing
+mount --bind "/mnt/external/$rootsubdir" /newroot 2>/dev/null || rollback external-bind-failed
+INIT_TARGET=/sbin/init
+if [ -L /newroot/sbin/init ]; then
+    init_link=$(readlink /newroot/sbin/init 2>/dev/null)
+    case "$init_link" in
+        /*) [ -x "/newroot$init_link" ] || rollback external-init-target-missing ;;
+        *)  [ -x "/newroot/sbin/$init_link" ] || rollback external-init-target-missing ;;
+    esac
+elif [ -x /newroot/sbin/init ]; then
+    :
+elif [ -x /newroot/bin/init ]; then
+    INIT_TARGET=/bin/init
+elif [ -x /newroot/init ]; then
+    INIT_TARGET=/init
+else
+    rollback external-init-missing
+fi
+
+persist "stage=external-init-ready target=$INIT_TARGET"
+[ "$INIT_TARGET" = "/sbin/init" ] || rollback unsupported-init-target
+mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run /newroot/.rfv2-oldroot || rollback external-runtime-paths-failed
+
+# Preserve the selected Define STARTUP exactly as on a native eMMC boot.
+# Early persistent tracing already mounts the real boot store.  Re-mounting
+# the same device on the occupied /boot path fails on Novaler and incorrectly
+# triggers fallback after the external root and init have both been verified.
+# Keep the existing mount; mount bootdev only when /boot is genuinely absent.
+/bin/busybox grep -q ' /boot ' /proc/mounts 2>/dev/null || \
+    mount "$bootdev" /boot 2>/dev/null || rollback define-boot-mount-failed
+[ -s /boot/STARTUP.redflag-selected ] || rollback define-selected-startup-missing
+sed "s#userdataroot=[^ ]*#userdataroot=$rootdev#g" /boot/STARTUP.redflag-selected > /boot/STARTUP || rollback define-startup-copy-failed
+persist "stage=define-startup-runtime-root rootdev=$rootdev"
+sync
+persist "stage=define-startup-preserved"
+
+mount --move /proc /newroot/proc 2>/dev/null || rollback move-proc-failed
+mount --move /sys /newroot/sys 2>/dev/null || rollback move-sys-failed
+mount --move /dev /newroot/dev 2>/dev/null || rollback move-dev-failed
+
+persist "stage=pivot-root"
+sync
+exec /sbin/rfv2-pivot-root
+rollback pivot-root-returned

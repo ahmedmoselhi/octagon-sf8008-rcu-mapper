@@ -1,0 +1,868 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+from __future__ import print_function
+
+import hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile, time
+DEVNULL=open(os.devnull,'r+b')
+FORMAT='rfv2-define-external-v1'
+BOOT_DEVICE='/dev/mmcblk0p3'
+P16='/dev/mmcblk0p16'
+CAPACITY=16*1024*1024
+BASE=os.path.dirname(os.path.abspath(__file__))
+PIVOT=os.path.join(BASE,'rfv2-pivot-root')
+EXT4=os.path.join(BASE,'ext4-read.py')
+LOG='/data/define-multiboot-last.log'
+
+def fail(msg): raise RuntimeError(msg)
+def log(msg):
+    try:
+        with open(LOG,'a') as f: f.write('%s STAGE=%s\n'%(time.strftime('%Y-%m-%d %H:%M:%S'),msg))
+    except Exception: pass
+
+def is_sf8008():
+    try:
+        return 'sf8008' in open('/proc/cmdline','r').read().lower()
+    except Exception:
+        return False
+
+def syncfs():
+    fn=getattr(os,'sync',None)
+    if fn: fn()
+    else: subprocess.check_call(['sync'],stdout=DEVNULL,stderr=DEVNULL)
+
+def ensure(path):
+    if not os.path.isdir(path): os.makedirs(path)
+
+def _fsync_parent(path):
+    d=os.path.dirname(path) or '.'
+    flags=os.O_RDONLY|getattr(os,'O_DIRECTORY',0)
+    fd=os.open(d,flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def atomic(path,data,binary=False):
+    # b161: durable same-directory replacement. Never unlink the live target
+    # before rename: after a sudden power loss the directory must name either
+    # the complete old file or the complete new file, never an intentional gap.
+    d=os.path.dirname(path); ensure(d)
+    fd,tmp=tempfile.mkstemp(prefix='.rfv2-new-',dir=d)
+    try:
+        mode='wb' if binary else 'w'
+        with os.fdopen(fd,mode) as f:
+            if binary and isinstance(data,str): data=data.encode('utf-8')
+            if (not binary) and not isinstance(data,str): data=data.decode('utf-8')
+            f.write(data); f.flush(); os.fsync(f.fileno())
+        os.rename(tmp,path)
+        _fsync_parent(path)
+        expected=data if binary else data.encode('utf-8')
+        with open(path,'rb') as check:
+            actual=check.read()
+        if actual!=expected: fail('atomik dosya geri okuma doğrulaması başarısız: %s'%path)
+    except Exception:
+        try:
+            if os.path.exists(tmp): os.unlink(tmp)
+        except Exception: pass
+        raise
+
+def sha256(path,limit=None):
+    h=hashlib.sha256(); left=limit
+    with open(path,'rb',0) as f:
+        while True:
+            n=1024*1024 if left is None else min(1024*1024,left)
+            if n<=0: break
+            b=f.read(n)
+            if not b: break
+            h.update(b)
+            if left is not None: left-=len(b)
+    if limit is not None and left!=0: fail('eksik fiziksel okuma: %s'%path)
+    return h.hexdigest()
+
+
+def physical_base(device):
+    name=os.path.basename(str(device or '').strip())
+    if re.match(r'^sd[a-z]+[0-9]+$',name):
+        return re.sub(r'[0-9]+$','',name)
+    if re.match(r'^mmcblk[0-9]+p[0-9]+$',name):
+        return name.rsplit('p',1)[0]
+    if re.match(r'^nvme[0-9]+n[0-9]+p[0-9]+$',name):
+        return name.rsplit('p',1)[0]
+    return ''
+
+def partition_for(base,number):
+    if re.match(r'^sd[a-z]+$',base): return '/dev/%s%d'%(base,number)
+    if re.match(r'^(?:mmcblk[0-9]+|nvme[0-9]+n[0-9]+)$',base): return '/dev/%sp%d'%(base,number)
+    return ''
+
+def block_bytes(device):
+    # b62: BusyBox blockdev on some SF8008 images returns an empty string even
+    # for valid block devices.  The kernel's sysfs sector count is authoritative
+    # and does not depend on userspace blockdev implementation.
+    name=os.path.basename(os.path.realpath(device))
+    sys_size=os.path.join('/sys/class/block',name,'size')
+    try:
+        sectors=int(open(sys_size,'r').read().strip())
+        if sectors>0:
+            return sectors*512
+    except Exception:
+        pass
+    try:
+        out=subprocess.check_output(['blockdev','--getsize64',device],stderr=DEVNULL)
+        text=out.decode('ascii','ignore').strip()
+        return int(text) if text else 0
+    except Exception:
+        return 0
+
+def external_carrier_layout(mountpoint,data_device):
+    """Return the current-device carrier contract, or None for legacy RFV2.
+
+    The runtime /dev name is authoritative for pairing p1+p2.  Stored names are
+    diagnostic only because SD/USB enumeration may change across kernels/reboots.
+    """
+    meta_path=os.path.join(mountpoint,'state','device.json')
+    if not os.path.isfile(meta_path): return None
+    try: meta=read_json(meta_path)
+    except Exception: return None
+    if str(meta.get('layout') or '')!='rfv2-external-carrier-v1': return None
+    if int(meta.get('carrier_bytes') or 0)!=CAPACITY: fail('harici carrier metadata boyutu geçersiz')
+    base=physical_base(data_device)
+    if not base: fail('harici data aygıtı carrier için çözülemedi: '+data_device)
+    carrier=partition_for(base,1); expected_data=partition_for(base,2)
+    if os.path.realpath(data_device)!=os.path.realpath(expected_data):
+        fail('harici carrier düzeninde root p2 olmalı: root=%s expected=%s'%(data_device,expected_data))
+    if not os.path.exists(carrier): fail('harici raw carrier bulunamadı: '+carrier)
+    if block_bytes(carrier)!=CAPACITY: fail('harici raw carrier 16 MiB değil: '+carrier)
+    return {'carrier':carrier,'data':expected_data,'base':base,'meta':meta}
+
+def external_boot_command(carrier):
+    """Translate a proven SF8008 external raw-kernel partition to STARTUP boot target.
+
+    Recovery/native-SD and USB/NVMe-in-USB field records prove usb0.sdXn.
+    Internal NVMe exposed as /dev/nvme* needs a separately proven U-Boot alias;
+    fail closed rather than invent hdd0 mapping from Linux numbering.
+    """
+    name=os.path.basename(carrier)
+    if re.match(r'^sd[a-z]+1$',name): return 'usb0.'+name
+    fail('SF8008 doğrudan harici kernel boot takma adı doğrulanmadı: '+carrier)
+
+
+def _mounted_source_for(device):
+    # b126: a carrier-v1 p2 can be mounted both as the running rootsubdir
+    # filesystem (/) and at its canonical RFV2 top-level mount.  Arbitration
+    # must inspect top-level state/device.json, never the rootsubdir view.
+    real=os.path.realpath(device)
+    matches=[]
+    try:
+        for raw in open('/proc/mounts','r').read().splitlines():
+            p=raw.split()
+            if len(p)>=4 and os.path.realpath(p[0])==real:
+                point=p[1].replace('\\040',' ')
+                matches.append(point)
+                meta=os.path.join(point,'state','device.json')
+                if os.path.isfile(meta):
+                    try:
+                        data=read_json(meta)
+                        if (str(data.get('layout') or '')=='rfv2-external-carrier-v1' and
+                            int(data.get('carrier_bytes') or 0)==CAPACITY):
+                            return point,False
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    # A matching mount without top-level carrier metadata (most importantly
+    # '/') is not a valid arbitration view.  Let the caller acquire a private
+    # top-level mount instead of silently treating the active carrier as
+    # unprepared.
+    if matches:
+        log('B126_CARRIER_TOPLEVEL_MOUNT_NOT_FOUND DEVICE=%s MOUNTS=%s' %
+            (real,','.join(matches)))
+    return '',False
+
+def _carrier_v1_for_data_device(device):
+    """Resolve a carrier-v1 p1/p2 pair without trusting stored /dev names."""
+    base=physical_base(device)
+    if not base: return None
+    data=partition_for(base,2); carrier=partition_for(base,1)
+    if not data or not carrier or not os.path.exists(data) or not os.path.exists(carrier):
+        return None
+    point,mounted_here=_mounted_source_for(data)
+    if not point:
+        point=tempfile.mkdtemp(prefix='rfv2-carrier-arb-',dir='/tmp')
+        try:
+            mount(data,point,'rw'); mounted_here=True
+        except Exception:
+            try: os.rmdir(point)
+            except OSError: pass
+            return None
+    record=None
+    try:
+        meta_path=os.path.join(point,'state','device.json')
+        if not os.path.isfile(meta_path): return None
+        try: meta=read_json(meta_path)
+        except Exception: return None
+        if str(meta.get('layout') or '')!='rfv2-external-carrier-v1': return None
+        if int(meta.get('carrier_bytes') or 0)!=CAPACITY: return None
+        if block_bytes(carrier)!=CAPACITY: return None
+        record={'base':base,'data':data,'carrier':carrier,'mount':point,
+                'mounted_here':mounted_here,'meta':meta}
+        return record
+    except Exception:
+        return None
+    finally:
+        # A valid record keeps a temporary mount alive for the caller; every
+        # rejected/non-carrier candidate is unmounted immediately.
+        if mounted_here and record is None:
+            umount(point)
+            try: os.rmdir(point)
+            except OSError: pass
+
+def _close_carrier_record(record):
+    if not record: return
+    if record.get('mounted_here'):
+        point=record.get('mount') or ''
+        if point:
+            umount(point)
+            try: os.rmdir(point)
+            except OSError: pass
+
+def _candidate_external_data_devices():
+    rows=[]
+    try:
+        names=sorted(os.listdir('/sys/class/block'))
+    except Exception:
+        names=[]
+    for name in names:
+        if not re.match(r'^sd[a-z]+2$',name):
+            continue
+        dev='/dev/'+name
+        if os.path.exists(dev): rows.append(dev)
+    return rows
+
+def _uimage_header(path):
+    try:
+        with open(path,'rb',0) as f: return f.read(64)
+    except Exception:
+        return b''
+
+def _write_carrier_header(path,data):
+    if len(data)!=64: fail('carrier başlık boyutu geçersiz: '+path)
+    with open(path,'r+b',0) as f:
+        f.seek(0); f.write(data); f.flush(); os.fsync(f.fileno())
+    syncfs()
+    if _uimage_header(path)!=data: fail('carrier başlık geri okuma doğrulaması başarısız: '+path)
+
+def arbitrate_external_carriers(target_carrier):
+    """Make exactly one recognized SF8008 carrier-v1 p1 bootable.
+
+    The SF8008 vendor loader contains an ALL-USB kernel scan path.  Therefore
+    Linux sdX lettering cannot safely select one physical carrier when multiple
+    external devices are present.  Keep the selected device's full uImage
+    intact and invalidate only the 64-byte uImage header on every OTHER proven
+    carrier-v1 p1.  Selecting that device later rewrites its complete p1 from
+    its own image kernel.bin before STARTUP is committed.
+
+    Returns rollback records.  The caller must restore them if the transition
+    fails before STARTUP commit; on success they deliberately remain parked.
+    """
+    target_real=os.path.realpath(target_carrier)
+    if block_bytes(target_real)!=CAPACITY:
+        fail('hedef carrier 16 MiB değil: '+target_carrier)
+    head=_uimage_header(target_real)
+    if len(head)!=64 or head[:4]!=b'\x27\x05\x19\x56':
+        fail('hedef carrier U-Boot uImage değil: '+target_carrier)
+    changed=[]; seen=set()
+    try:
+        for data in _candidate_external_data_devices():
+            rec=_carrier_v1_for_data_device(data)
+            if not rec: continue
+            try:
+                carrier=os.path.realpath(rec['carrier'])
+                if carrier in seen: continue
+                seen.add(carrier)
+                if carrier==target_real: continue
+                old=_uimage_header(carrier)
+                if len(old)!=64: fail('diğer carrier başlığı okunamadı: '+carrier)
+                # Already parked carriers are safe and need no further write.
+                if old[:4]!=b'\x27\x05\x19\x56':
+                    log('B70_CARRIER_ALREADY_PARKED CARRIER=%s DATA=%s'%(carrier,rec['data']))
+                    continue
+                parked=b'\0'*64
+                _write_carrier_header(carrier,parked)
+                changed.append((carrier,old))
+                try:
+                    marker=os.path.join(rec['mount'],'state','carrier-arbitration.json')
+                    atomic(marker,json.dumps({
+                        'format':'rfv2-sf8008-carrier-arbitration-v1',
+                        'state':'parked',
+                        'carrier':carrier,
+                        'target_carrier':target_real,
+                        'updated_at':time.strftime('%Y-%m-%d %H:%M:%S')
+                    },sort_keys=True,indent=2)+'\n')
+                except Exception:
+                    pass
+                log('B70_CARRIER_PARKED CARRIER=%s DATA=%s TARGET=%s'%(carrier,rec['data'],target_real))
+            finally:
+                _close_carrier_record(rec)
+        # Re-read the selected carrier after all writes: arbitration must never
+        # damage the target.
+        if _uimage_header(target_real)[:4]!=b'\x27\x05\x19\x56':
+            fail('hedef carrier arbitration sırasında bozuldu: '+target_real)
+        log('B70_SINGLE_ACTIVE_CARRIER_READY TARGET=%s PARKED=%s'%(target_real,len(changed)))
+        return changed
+    except Exception:
+        for carrier,old in reversed(changed):
+            try: _write_carrier_header(carrier,old)
+            except Exception: pass
+        raise
+
+def rollback_external_carrier_arbitration(records):
+    for carrier,old in reversed(records or []):
+        try:
+            _write_carrier_header(carrier,old)
+            log('B70_CARRIER_ROLLBACK CARRIER=%s'%carrier)
+        except Exception as error:
+            log('B70_CARRIER_ROLLBACK_FAILED CARRIER=%s ERROR=%s'%(carrier,error))
+
+def kernel_release(path,limit=CAPACITY):
+    rx=re.compile(br'Linux-([0-9][0-9A-Za-z._+\-]*)'); carry=b''; left=limit
+    with open(path,'rb',0) as f:
+        while left>0:
+            b=f.read(min(1024*1024,left))
+            if not b: break
+            left-=len(b); m=rx.search(carry+b)
+            if m: return m.group(1).decode('ascii','ignore')
+            carry=(carry+b)[-128:]
+    return ''
+
+def modules(root):
+    p=os.path.join(root,'lib','modules')
+    if not os.path.isdir(p): return []
+    return sorted(x for x in os.listdir(p) if os.path.isdir(os.path.join(p,x)))
+
+def mount(device,point,opts='rw'):
+    subprocess.check_call(['mount','-o',opts,device,point],stdout=DEVNULL,stderr=DEVNULL)
+def umount(point): subprocess.call(['umount',point],stdout=DEVNULL,stderr=DEVNULL)
+
+def read_json(path):
+    with open(path,'r') as f: v=json.load(f)
+    if not isinstance(v,dict): fail('metadata nesnesi geçersiz')
+    return v
+
+def startup_value(text,key):
+    m=re.search(r'(?:^|[\s\'\"])%s=([^\s\'\"]+)'%re.escape(key),text)
+    return m.group(1).strip() if m else ''
+
+def slot_values(n):
+    n=str(n)
+    if n not in ('1','2','3','4'): fail('slot geçersiz')
+    return {'slot':n,'kernel':'/dev/mmcblk0p%d'%(11+int(n)),'root':P16,
+            'rootsubdir':'linuxrootfs'+n,'userdata':'userdata'+n,'startup':'STARTUP_'+n}
+
+def canonical_native_startup(text,n):
+    v=slot_values(n)
+    return (startup_value(text,'root')==P16 and
+            startup_value(text,'rootsubdir').strip('/')==v['rootsubdir'] and
+            startup_value(text,'kernel')==v['kernel'])
+
+def boot_store_rw():
+    for raw in open('/proc/mounts','r').read().splitlines():
+        p=raw.split()
+        if len(p)>=4 and os.path.realpath(p[0])==os.path.realpath(BOOT_DEVICE) and 'rw' in p[3].split(','):
+            pt=p[1].replace('\\040',' ')
+            if any(os.path.isfile(os.path.join(pt,'STARTUP_'+n)) for n in ('1','2','3','4')): return pt,False
+    pt=tempfile.mkdtemp(prefix='rfv2-final-boot-',dir='/tmp')
+    try:
+        subprocess.check_call(['mount','-t','vfat','-o','rw',BOOT_DEVICE,pt],stdout=DEVNULL,stderr=DEVNULL)
+        if not any(os.path.isfile(os.path.join(pt,'STARTUP_'+n)) for n in ('1','2','3','4')): fail('SF8008 boot deposu doğrulanamadı')
+        return pt,True
+    except Exception:
+        umount(pt)
+        try: os.rmdir(pt)
+        except OSError: pass
+        raise
+
+def p16_full_ro():
+    # Reuse an existing full p16 filesystem view when one is already mounted.
+    # The active root at / may be a rootsubdir view, so accept a mountpoint only
+    # when it visibly exposes all four native linuxrootfsN directories.
+    for raw in open('/proc/mounts','r').read().splitlines():
+        p=raw.split()
+        if len(p)>=4 and os.path.realpath(p[0])==os.path.realpath(P16):
+            pt=p[1].replace('\\040',' ')
+            if all(os.path.isdir(os.path.join(pt,'linuxrootfs'+n)) for n in ('1','2','3','4')):
+                return pt,False
+    pt=tempfile.mkdtemp(prefix='rfv2-final-p16-ro-',dir='/tmp')
+    try:
+        mount(P16,pt,'ro')
+        return pt,True
+    except Exception:
+        try: os.rmdir(pt)
+        except OSError: pass
+        raise
+
+
+def protected_native_slots(boot):
+    protected={}; empty=[]
+    pt,pm=p16_full_ro()
+    try:
+        for n in ('1','2','3','4'):
+            v=slot_values(n); sp=os.path.join(boot,v['startup'])
+            # STARTUP_N is only a native slot template.  It proves how a native
+            # slot would boot, not that a native rootfs is currently installed.
+            # Still fail closed when the template itself is missing/noncanonical.
+            if not os.path.isfile(sp):
+                protected[n]=(v['kernel'],'startup-missing'); continue
+            try:
+                text=open(sp,'r').read()
+            except Exception:
+                protected[n]=(v['kernel'],'startup-unreadable'); continue
+            if not canonical_native_startup(text,n):
+                protected[n]=(v['kernel'],'startup-noncanonical'); continue
+            root=os.path.join(pt,v['rootsubdir'])
+            if not os.path.isdir(root):
+                empty.append(n); continue
+            try:
+                names=[x for x in os.listdir(root)
+                       if x not in ('.','..','lost+found','.redflag')]
+            except Exception:
+                protected[n]=(v['kernel'],'root-unreadable'); continue
+
+            # b60: RedFlag bookkeeping alone is not an installed native image.
+            # FlashTool deliberately leaves .redflag/slot.json + image.json in an
+            # otherwise empty slot (for example name=Boş).  Historical STARTUP
+            # records and an old carrier kernel on p12-p15 must not convert that
+            # metadata-only slot into native ownership.  Conversely, ANY payload
+            # outside known bookkeeping is treated as native/uncertain and is
+            # protected.  This keeps the carrier decision bounded and fail-closed.
+            if not names:
+                empty.append(n)
+                log('FINAL_NATIVE_SLOT_EMPTY SLOT=%s ROOT=%s REASON=metadata-only-or-empty'%(n,v['rootsubdir']))
+                continue
+
+            rel=kernel_release(v['kernel'],CAPACITY) or 'unknown'
+            protected[n]=(v['kernel'],rel)
+            log('FINAL_NATIVE_SLOT_PROTECTED SLOT=%s ROOT=%s REASON=rootfs-payload FIRST=%s'%
+                (n,v['rootsubdir'],','.join(sorted(names)[:8])))
+    finally:
+        if pm:
+            umount(pt)
+            try: os.rmdir(pt)
+            except OSError: pass
+    return protected,empty
+
+
+def choose_external_carrier(boot):
+    protected,empty=protected_native_slots(boot)
+    # Prefer Slot4, then Slot3, Slot2, Slot1. Never use a proven native slot.
+    for n in ('4','3','2','1'):
+        if n in empty:
+            v=slot_values(n)
+            log('FINAL_CARRIER_SELECTED SLOT=%s DEVICE=%s PROTECTED=%s'%(n,v['kernel'],','.join(sorted(protected)) or '-'))
+            return v,protected
+    fail('SF8008 güvenli harici taşıyıcısı yok: p12-p15 bölümlerinin tamamı kurulu eMMC slotlarına ait')
+
+def write_kernel(source,target):
+    size=os.path.getsize(source)
+    if size<64 or size>CAPACITY: fail('kernel.bin boyutu geçersiz')
+    payload=sha256(source)
+    with open(source,'rb',0) as src,open(target,'r+b',0) as dst:
+        dst.seek(0); left=size
+        while left:
+            b=src.read(min(1024*1024,left))
+            if not b: fail('kernel eksik okundu')
+            dst.write(b); left-=len(b)
+        zero=b'\0'*(1024*1024); left=CAPACITY-size
+        while left:
+            b=zero[:min(len(zero),left)]; dst.write(b); left-=len(b)
+        dst.flush(); os.fsync(dst.fileno())
+    syncfs()
+    if sha256(target,size)!=payload: fail('harici taşıyıcı kernel geri okuma doğrulaması başarısız')
+    return size,payload,sha256(target,CAPACITY)
+
+def _safe_startup_backup(boot, current, keep=5):
+    """Keep the latest STARTUP history by persistent creation order, not wall clock."""
+    import errno as _b158_errno
+    import hashlib as _b158_hashlib
+    import re as _b158_re
+    import stat as _b158_stat
+    payload = current.encode('utf-8') if isinstance(current, str) else current
+    if not payload or not payload.strip():
+        raise RuntimeError('SF8008 STARTUP backup kaynağı boş')
+    rx = _b158_re.compile(r'^STARTUP\.redflagbak\.[0-9]{8}-[0-9]{6}(?:-[0-9]{2})?$')
+    found = {}
+    for name in os.listdir(boot):
+        if not rx.match(name): continue
+        path = os.path.join(boot, name); st = os.lstat(path)
+        if not _b158_stat.S_ISREG(st.st_mode) or getattr(st, 'st_nlink', 1) != 1:
+            raise RuntimeError('SF8008 STARTUP backup rotasyonu güvenli olmayan kayıt buldu: %s' % name)
+        found[name] = path
+    order_path = os.path.join(boot, 'STARTUP.redflagbak.order')
+    order = []
+    try:
+        with open(order_path, 'r') as f:
+            for line in f:
+                name = line.strip()
+                if name in found and name not in order: order.append(name)
+    except Exception:
+        pass
+    # Unknown files are retained as newest. This makes a backup created before
+    # a power loss/state-write failure safe even when its timestamp went back.
+    for name in sorted(found):
+        if name not in order: order.append(name)
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    def _candidate():
+        for idx in range(100):
+            name = 'STARTUP.redflagbak.' + stamp + ('' if idx == 0 else '-%02d' % idx)
+            path = os.path.join(boot, name)
+            if not os.path.lexists(path): return name, path
+        raise RuntimeError('SF8008 STARTUP backup adı için boş çakışma yuvası bulunamadı')
+    def _create(path):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o755)
+        try:
+            done = 0
+            while done < len(payload):
+                n = os.write(fd, payload[done:])
+                if not n: raise IOError('STARTUP backup kısa yazıldı')
+                done += n
+            os.fsync(fd)
+        finally: os.close(fd)
+        with open(path, 'rb') as f: check = f.read()
+        if _b158_hashlib.sha256(check).digest() != _b158_hashlib.sha256(payload).digest():
+            try: os.unlink(path)
+            except Exception: pass
+            raise RuntimeError('SF8008 STARTUP backup geri okuma doğrulaması başarısız')
+    name, path = _candidate()
+    try:
+        _create(path)
+    except OSError as exc:
+        if getattr(exc, 'errno', None) != _b158_errno.ENOSPC or len(order) < keep: raise
+        victim = order.pop(0); os.unlink(found[victim]); found.pop(victim, None)
+        name, path = _candidate(); _create(path)
+    found[name] = path; order.append(name)
+    while len(order) > keep:
+        victim = order.pop(0)
+        if victim != name and victim in found:
+            os.unlink(found[victim]); found.pop(victim, None)
+    tmp = order_path + '.tmp'
+    try:
+        with open(tmp, 'w') as f:
+            f.write(''.join(x + '\n' for x in order)); f.flush(); os.fsync(f.fileno())
+        os.rename(tmp, order_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp): os.unlink(tmp)
+        except Exception: pass
+    try: os.sync()
+    except Exception: pass
+    return path
+
+def preserve_lastgood_and_backup(boot):
+    sp=os.path.join(boot,'STARTUP'); cur=open(sp,'rb').read() if os.path.isfile(sp) else b''
+    if cur and b'root=/dev/mmcblk0p16' in cur and b'RedFlagImages/' not in cur and b'rfv2-bootstrap/' not in cur:
+        atomic(os.path.join(boot,'STARTUP.redflag-lastgood'),cur,True)
+    if cur: _safe_startup_backup(boot,cur,5)
+    return cur
+
+def arm_verified_lastgood(boot):
+    # b161 power-loss barrier: before any external carrier kernel is modified,
+    # publish the independently retained native eMMC STARTUP as the live target.
+    # A crash after this point therefore cannot ask the bootloader to execute a
+    # half-written external p1 kernel.
+    last_path=os.path.join(boot,'STARTUP.redflag-lastgood')
+    if not os.path.isfile(last_path):
+        fail('SF8008 güvenli eMMC lastgood STARTUP bulunamadı')
+    last=open(last_path,'rb').read()
+    if (not last or not last.strip() or b'root=/dev/mmcblk0p16' not in last or
+            b'RedFlagImages/' in last or b'rfv2-bootstrap/' in last or
+            not re.search(br'kernel=/dev/mmcblk0p1[2-5](?:\s|[\'"]|$)',last)):
+        fail('SF8008 güvenli eMMC lastgood STARTUP doğrulanamadı')
+    startup_path=os.path.join(boot,'STARTUP')
+    atomic(startup_path,last,True)
+    syncfs()
+    if open(startup_path,'rb').read()!=last:
+        fail('SF8008 eMMC güvenlik STARTUP yayını doğrulanamadı')
+    log('B161_POWERLOSS_EMMC_BARRIER_ARMED')
+    return last
+
+def runtime_extra_tokens():
+    try: toks=open('/proc/cmdline','r').read().split()
+    except Exception: toks=[]
+    skip=('root=','rootsubdir=','rootfstype=','kernel=','userdataroot=','userdatasubdir=','init=','panic=','rootdelay=')
+    return [x for x in toks if x!='rootwait' and not x.startswith(skip)]
+
+def external_e2(request_path):
+    if not is_sf8008(): fail('harici Enigma2 taşıyıcısı yalnız SF8008 için etkin')
+    req=read_json(request_path); device=str(req.get('rootdev') or '').strip(); sub=str(req.get('rootsubdir') or '').strip('/')
+    if not device.startswith('/dev/') or not sub.startswith('RedFlagImages/Slot'): fail('SF8008 harici Enigma2 hedefi geçersiz')
+    em=tempfile.mkdtemp(prefix='rfv2-final-e2-',dir='/tmp'); mounted=False; boot=''; bm=False; arbitration=[]; committed=False
+    try:
+        mount(device,em,'rw'); mounted=True; root=os.path.join(em,sub)
+        if not os.path.isdir(root): fail('harici Enigma2 rootfs bulunamadı')
+        if not (os.path.isfile(os.path.join(root,'usr/bin/enigma2')) or os.path.isfile(os.path.join(root,'usr/bin/enigma2.sh'))): fail('harici hedef Enigma2 değil')
+        kernel=os.path.join(root,'boot/kernel.bin')
+        if not os.path.isfile(kernel): fail('harici Enigma2 kernel.bin bulunamadı')
+        with open(kernel,'rb') as f:
+            if f.read(4)!=b'\x27\x05\x19\x56': fail('harici Enigma2 kernel.bin U-Boot uImage değil')
+        rel=kernel_release(kernel,os.path.getsize(kernel)); mods=modules(root)
+        if not rel or rel not in mods: fail('harici E2 rootfs/kernel uyumsuz: kernel=%s modules=%s'%(rel or '?',','.join(mods) or '?'))
+        boot,bm=boot_store_rw()
+        layout=external_carrier_layout(em,device)
+        if layout:
+            # b61: use the raw p1 carrier on the SAME external device. eMMC
+            # p12-p15 remain native/immutable and no carrier history exists.
+            carrier_device=layout['carrier']
+            boot_command=external_boot_command(carrier_device)
+            preserve_lastgood_and_backup(boot)
+            arm_verified_lastgood(boot)
+            write_kernel(kernel,carrier_device)
+            if kernel_release(carrier_device,CAPACITY)!=rel:
+                fail('harici E2 external carrier kernel release doğrulaması başarısız')
+            arbitration=arbitrate_external_carriers(carrier_device)
+            args=['root='+layout['data'],'rootsubdir='+sub,'rootfstype=ext4',
+                  'kernel='+carrier_device,'rootwait']+runtime_extra_tokens()
+            startup="boot %s '%s'\n"%(boot_command,' '.join(args))
+            atomic(os.path.join(boot,'STARTUP.redflag-selected'),startup)
+            atomic(os.path.join(boot,'STARTUP'),startup)
+            syncfs()
+            if open(os.path.join(boot,'STARTUP'),'r').read()!=startup:
+                fail('harici E2 external-carrier STARTUP doğrulanamadı')
+            committed=True
+            log('B70_EXTERNAL_CARRIER_READY CARRIER=%s DATA=%s BOOT=%s PARKED=%s'%(carrier_device,layout['data'],boot_command,len(arbitration)))
+            print('E2_EXTERNAL_CARRIER_READY'); print('E2_READY'); print('CARRIER='+carrier_device); return 0
+
+        # Legacy RFV2 remains exactly on the field-passed b60 empty-eMMC-carrier
+        # path.  Old prepared media therefore remain bootable without conversion.
+        carrier,protected=choose_external_carrier(boot)
+        preserve_lastgood_and_backup(boot)
+        arm_verified_lastgood(boot)
+        write_kernel(kernel,carrier['kernel'])
+        if kernel_release(carrier['kernel'],CAPACITY)!=rel: fail('harici E2 taşıyıcı kernel release doğrulaması başarısız')
+        args=['root='+device,'rootsubdir='+sub,'rootfstype=ext4','kernel='+carrier['kernel'],'rootwait']+runtime_extra_tokens()
+        startup="boot emmcflash0.linuxkernel%s '%s'\n"%(carrier['slot'],' '.join(args))
+        atomic(os.path.join(boot,'STARTUP.redflag-selected'),startup)
+        atomic(os.path.join(boot,'STARTUP'),startup)
+        syncfs()
+        if open(os.path.join(boot,'STARTUP'),'r').read()!=startup: fail('harici E2 STARTUP doğrulanamadı')
+        print('E2_DIRECT_READY'); print('E2_READY'); print('CARRIER='+carrier['kernel']); return 0
+    finally:
+        if arbitration and not committed:
+            rollback_external_carrier_arbitration(arbitration)
+        if bm and boot: umount(boot)
+        if mounted: umount(em)
+        try: os.rmdir(em)
+        except OSError: pass
+        if bm and boot:
+            try: os.rmdir(boot)
+            except OSError: pass
+
+def rooted_file(root,path):
+    root=os.path.abspath(root); cur=os.path.abspath(path); prefix=root+os.sep
+    for _ in range(40):
+        if cur!=root and not cur.startswith(prefix): fail('bootstrap bağımlılığı rootfs dışında')
+        if not os.path.islink(cur):
+            if not os.path.isfile(cur): fail('bootstrap bağımlılığı dosya değil')
+            return cur
+        t=os.readlink(cur); cur=os.path.normpath(os.path.join(root,t.lstrip('/'))) if os.path.isabs(t) else os.path.normpath(os.path.join(os.path.dirname(cur),t))
+    fail('bootstrap symlink döngüsü')
+
+def copy_rooted(root,src,dst): shutil.copy2(rooted_file(root,src),dst)
+
+def bootstrap_init_text():
+    return r'''#!/bin/sh
+PATH=/bin:/sbin
+export PATH
+mkdir -p /proc /sys /dev /tmp /run /mnt/external /newroot /boot
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+exec >>/rfv2-bootstrap.log 2>&1
+. /etc/redflag-bootstrap.conf || exit 1
+hard_reboot(){ sync; echo 1 >/proc/sys/kernel/sysrq 2>/dev/null; echo b >/proc/sysrq-trigger 2>/dev/null; while true; do sleep 60; done; }
+fail_closed(){ echo "stage=rollback-fail-closed reason=$1"; sync; while true; do sleep 60; done; }
+rollback(){
+ echo "stage=rollback reason=$1"
+ mount "$bootdev" /boot 2>/dev/null || fail_closed boot-mount-failed
+ [ -s /boot/STARTUP.redflag-lastgood ] || fail_closed lastgood-startup-missing
+ cp -f /boot/STARTUP.redflag-lastgood /boot/STARTUP || fail_closed lastgood-startup-copy-failed
+ /bin/busybox cmp -s /boot/STARTUP.redflag-lastgood /boot/STARTUP || fail_closed lastgood-startup-verify-failed
+ sync; sleep 3; hard_reboot
+}
+[ -x /sbin/mdev ] && echo /sbin/mdev >/proc/sys/kernel/hotplug 2>/dev/null
+[ -x /sbin/mdev ] && mdev -s 2>/dev/null
+for pattern in ohci-platform.ko ehci-platform.ko xhci-plat-hcd.ko; do module="$(find /lib/modules -type f -name "$pattern" 2>/dev/null | head -n 1)"; [ -z "$module" ] || /sbin/insmod "$module" 2>/dev/null || true; done
+[ -x /sbin/mdev ] && mdev -s 2>/dev/null
+count=0; while [ ! -b "$rootdev" ] && [ "$count" -lt 15 ]; do sleep 1; mdev -s 2>/dev/null; count=$((count+1)); done
+[ -b "$rootdev" ] || rollback external-device-timeout
+mount -t ext4 -o rw "$rootdev" /mnt/external 2>/dev/null || mount -o rw "$rootdev" /mnt/external 2>/dev/null || rollback external-mount-failed
+case "$rootsubdir" in /*|*../*|../*|*/..|..) rollback unsafe-root-subdir;; esac
+[ -d "/mnt/external/$rootsubdir" ] || rollback external-root-missing
+mount --bind "/mnt/external/$rootsubdir" /newroot 2>/dev/null || rollback external-bind-failed
+/bin/busybox chroot /newroot /bin/sh -c '[ -x /sbin/init ]' 2>/dev/null || rollback external-init-missing
+mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run /newroot/boot /newroot/.rfv2-oldroot || rollback runtime-path-failed
+mount "$bootdev" /boot 2>/dev/null || rollback boot-mount-failed
+[ -s /boot/STARTUP.redflag-selected ] || rollback selected-startup-missing
+cp -f /boot/STARTUP.redflag-selected /boot/STARTUP || rollback startup-copy-failed
+printf '%s\n' "$slotdir" >"/mnt/external/RedFlagImages/.redflagactive"
+sync
+mount --move /boot /newroot/boot 2>/dev/null || rollback move-boot-failed
+mount --move /proc /newroot/proc 2>/dev/null || rollback move-proc-failed
+mount --move /sys /newroot/sys 2>/dev/null || rollback move-sys-failed
+mount --move /dev /newroot/dev 2>/dev/null || rollback move-dev-failed
+exec /sbin/rfv2-pivot-root
+rollback pivot-returned
+'''
+
+def complete_deps(external_root,bootstrap,command):
+    rx=re.compile(r'error while loading shared libraries:\s*([^:\s]+)'); copied=set()
+    for _ in range(32):
+        p=subprocess.Popen(['chroot',bootstrap]+list(command),stdout=subprocess.PIPE,stderr=subprocess.STDOUT,universal_newlines=True); out,_=p.communicate()
+        if p.returncode==0: return
+        m=rx.search(out or '')
+        if not m: fail('bootstrap çalıştırma testi başarısız: '+((out or '').strip().splitlines()[-1] if (out or '').strip() else str(p.returncode)))
+        lib=m.group(1)
+        if lib in copied or '/' in lib: fail('bootstrap bağımlılığı çözülemedi: '+lib)
+        cand=[]
+        for prefix in ('lib','usr/lib'):
+            base=os.path.join(external_root,prefix)
+            if not os.path.isdir(base): continue
+            for cur,ds,fs in os.walk(base):
+                if lib in fs: cand.append(os.path.join(cur,lib))
+        if not cand: fail('Define rootfs bağımlılığı bulunamadı: '+lib)
+        src=sorted(cand,key=lambda x:(0 if x.startswith(os.path.join(external_root,'lib')+os.sep) else 1,len(x),x))[0]
+        rel=os.path.relpath(src,external_root); dst=os.path.join(bootstrap,rel); ensure(os.path.dirname(dst)); copy_rooted(external_root,src,dst); copied.add(lib)
+    fail('bootstrap bağımlılık sınırı aşıldı')
+
+def p16_full_rw():
+    # Reuse only a mount that visibly exposes the p16 root, never a rootsubdir view.
+    for raw in open('/proc/mounts','r').read().splitlines():
+        p=raw.split()
+        if len(p)>=4 and os.path.realpath(p[0])==os.path.realpath(P16) and 'rw' in p[3].split(','):
+            pt=p[1].replace('\\040',' ')
+            if any(os.path.isdir(os.path.join(pt,'linuxrootfs'+n)) for n in ('1','2','3','4')): return pt,False
+    pt=tempfile.mkdtemp(prefix='rfv2-final-p16-',dir='/tmp')
+    try:
+        mount(P16,pt,'rw')
+        return pt,True
+    except Exception:
+        try: os.rmdir(pt)
+        except OSError: pass
+        raise
+
+def build_bootstrap(external_root,p16root,slot,device,rootsubdir,userdata,slotdir):
+    busy=os.path.join(external_root,'bin/busybox'); kmod=next((x for x in (os.path.join(external_root,'bin/kmod'),os.path.join(external_root,'usr/bin/kmod')) if os.path.isfile(x)),'')
+    if not os.path.isfile(busy) or not kmod or not os.path.isfile(PIVOT): fail('Define bootstrap dosyaları bulunamadı')
+    rel='rfv2-bootstrap/external-slot%s'%slot; final=os.path.join(p16root,rel); tmp=final+'.new-final'
+    if os.path.lexists(tmp): shutil.rmtree(tmp)
+    for n in ('bin','sbin','etc','proc','sys','dev','tmp','run','mnt','newroot','boot'): ensure(os.path.join(tmp,n))
+    copy_rooted(external_root,busy,os.path.join(tmp,'bin/busybox')); copy_rooted(external_root,kmod,os.path.join(tmp,'bin/kmod')); shutil.copy2(PIVOT,os.path.join(tmp,'sbin/rfv2-pivot-root'))
+    lib=os.path.join(external_root,'lib')
+    if os.path.isdir(lib): shutil.copytree(lib,os.path.join(tmp,'lib'),symlinks=True)
+    for app in ('sh','mount','umount','mkdir','sleep','cat','echo','cp','cmp','sync','mdev','find','head','reboot','chroot','awk','sha256sum'):
+        dst=os.path.join(tmp,'sbin' if app in ('mdev','reboot') else 'bin',app)
+        if not os.path.lexists(dst): os.symlink('/bin/busybox',dst)
+    for app in ('insmod','modprobe','depmod','rmmod','lsmod'):
+        dst=os.path.join(tmp,'sbin',app)
+        if not os.path.lexists(dst): os.symlink('/bin/kmod',dst)
+    init=bootstrap_init_text(); atomic(os.path.join(tmp,'init'),init); os.chmod(os.path.join(tmp,'init'),0o755)
+    config='rootdev=%s\nrootsubdir=%s\nuserdata_subdir=%s\nbootdev=%s\nslotdir=%s\n'%(device,rootsubdir,userdata,BOOT_DEVICE,slotdir)
+    atomic(os.path.join(tmp,'etc/redflag-bootstrap.conf'),config)
+    for p in ('bin/busybox','bin/kmod','sbin/rfv2-pivot-root'): os.chmod(os.path.join(tmp,p),0o755)
+    complete_deps(external_root,tmp,('/bin/sh','-n','/init')); complete_deps(external_root,tmp,('/bin/kmod','--help'))
+    old=final+'.old-final'
+    if os.path.lexists(old): shutil.rmtree(old)
+    if os.path.lexists(final): os.rename(final,old)
+    os.rename(tmp,final)
+    if os.path.lexists(old): shutil.rmtree(old)
+    return rel
+
+def external_define(request_path):
+    """Activate SF8008 external Define on the device-private raw p1 carrier.
+
+    b64 intentionally requires the current carrier-v1 layout.  The selected
+    Define kernel is written only to the same physical device's 16 MiB p1;
+    rootfs and userdata remain directory subtrees on p2.  No eMMC p12-p15
+    carrier, p16 bootstrap, init=/init bridge, or historical carrier state is
+    consulted on this path.
+    """
+    req=read_json(request_path)
+    if not is_sf8008(): fail('harici Define yalnız SF8008 için etkin')
+    if req.get('format')!=FORMAT or str(req.get('os_kind') or '').lower()!='define': fail('harici Define biçimi geçersiz')
+    slot=str(req.get('slot') or ''); device=str(req.get('device') or ''); slotdir=str(req.get('slot_dir') or ''); sub=str(req.get('rootsubdir') or '').strip('/'); userdata=str(req.get('userdata_subdir') or '').strip('/')
+    if not slot.isdigit() or not device.startswith('/dev/') or sub!='RedFlagImages/'+slotdir or not userdata.startswith('RedFlagImages/DefineUserdata/'): fail('harici Define hedef sözleşmesi geçersiz')
+    em=tempfile.mkdtemp(prefix='rfv2-final-def-',dir='/tmp'); mounted=False; boot=''; bm=False; old=b''; arbitration=[]; committed=False
+    try:
+        mount(device,em,'rw'); mounted=True; root=os.path.join(em,sub)
+        meta=read_json(os.path.join(root,'.redflag/image.json'))
+        if meta.get('format')!=FORMAT or str(meta.get('slot'))!=slot or meta.get('slot_dir')!=slotdir: fail('harici Define metadata eşleşmiyor')
+        krel=str(meta.get('boot_payload_subdir') or '').strip('/'); kernel=os.path.join(em,krel,'kernel.bin'); expected=str((((meta.get('payloads') or {}).get('kernel') or {}).get('sha256') or '')).lower()
+        if not os.path.isfile(kernel) or sha256(kernel)!=expected: fail('harici Define kernel doğrulanamadı')
+        with open(kernel,'rb') as f:
+            if f.read(4)!=b'\x27\x05\x19\x56': fail('harici Define kernel U-Boot uImage değil')
+        define_release=kernel_release(kernel,os.path.getsize(kernel)); define_modules=modules(root)
+        if not define_release or define_release not in define_modules:
+            fail('harici Define rootfs/kernel uyumsuz: kernel=%s modules=%s'%(define_release or '?',','.join(define_modules) or '?'))
+
+        layout=external_carrier_layout(em,device)
+        if not layout:
+            fail('harici Define için carrier-v1 düzeni gerekli; aygıtı FlashTool ile yeniden hazırlayın')
+        carrier_device=layout['carrier']
+        data_device=layout['data']
+        boot_command=external_boot_command(carrier_device)
+
+        boot,bm=boot_store_rw()
+        startup_path=os.path.join(boot,'STARTUP')
+        old=open(startup_path,'rb').read() if os.path.isfile(startup_path) else b''
+        preserve_lastgood_and_backup(boot)
+        arm_verified_lastgood(boot)
+
+        write_kernel(kernel,carrier_device)
+        if kernel_release(carrier_device,CAPACITY)!=define_release:
+            fail('harici Define external carrier kernel release doğrulaması başarısız')
+        arbitration=arbitrate_external_carriers(carrier_device)
+
+        args=['root='+data_device,'rootsubdir='+sub,'rootfstype=ext4',
+              'kernel='+carrier_device,'userdataroot='+data_device,
+              'userdatasubdir='+userdata,'rootwait']+runtime_extra_tokens()
+        startup="boot %s '%s'\n"%(boot_command,' '.join(args))
+        atomic(os.path.join(boot,'STARTUP.redflag-selected'),startup)
+        atomic(startup_path,startup)
+        atomic(os.path.join(em,'RedFlagImages/.redflagboot'),slotdir+'\n')
+        syncfs()
+        if open(startup_path,'r').read()!=startup:
+            fail('harici Define external-carrier STARTUP doğrulanamadı')
+        required=('root='+data_device,'rootsubdir='+sub,'kernel='+carrier_device,
+                  'userdataroot='+data_device,'userdatasubdir='+userdata)
+        written=open(startup_path,'r').read()
+        if any(value not in written for value in required) or 'init=/init' in written or 'root='+P16 in written:
+            fail('harici Define direct STARTUP sözleşmesi doğrulanamadı')
+        committed=True
+
+        log('B70_DEFINE_EXTERNAL_CARRIER_READY CARRIER=%s DATA=%s BOOT=%s SLOT=%s PARKED=%s'%(carrier_device,data_device,boot_command,slot,len(arbitration)))
+        print('READY'); print('DEFINE_EXTERNAL_CARRIER_READY'); print('CARRIER='+carrier_device); print('DATA='+data_device); return 0
+    except Exception:
+        if arbitration and not committed:
+            rollback_external_carrier_arbitration(arbitration)
+        # b161: once the eMMC barrier has been armed, never restore the old
+        # external STARTUP after a failed carrier transaction.  The carrier may
+        # already contain a new or partial kernel; re-arming the old external
+        # STARTUP could pair it with the wrong kernel.  Staying on verified eMMC
+        # is the fail-closed outcome.
+        raise
+    finally:
+        if bm and boot: umount(boot)
+        if mounted: umount(em)
+        for p in (boot,em):
+            try:
+                if p and os.path.isdir(p): os.rmdir(p)
+            except OSError: pass
+
+def main():
+    if len(sys.argv)==3 and sys.argv[1]=='--external-e2': return external_e2(sys.argv[2])
+    if len(sys.argv)==2 and not sys.argv[1].startswith('--'): return external_define(sys.argv[1])
+    fail('kullanım: helper request.json | --external-e2 request.json')
+
+if __name__=='__main__':
+    try: sys.exit(main())
+    except Exception as e:
+        print('ERROR: %s'%e,file=sys.stderr); sys.exit(1)

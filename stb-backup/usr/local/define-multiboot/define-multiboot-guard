@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+from __future__ import print_function
+import hashlib, os, sys
+
+APP = "/usr/local/define-multiboot/define-multiboot"
+SIG = "/usr/local/define-multiboot/define-multiboot.sig"
+LOG = "/tmp/define-multiboot-security.log"
+RSA_N = int("96F1FF7939D0A9741DEBFB0062388E944541EF18FEC7129F8C538B48AB230C118B2F86927D771EE39BE8DAF2796B69F37DA32C0F4B3894E949B2848574FC549E138A5366A4BBF683D707CB640E47176C485F94C85FA994C1C49508BCAB4F35A44182A7F54E9C1190219060E2E6261F5F7D26E4BF9591A0D2D2149FBCC6A8940FE9F603821694C4D19B81E1B06097C390CC116FD0ADA20C36EAC4EF21890685D4ACA14BB353209712A11F68E8D9A4C17FBC31926CD7F257DEE5E566AF8B450CF0E90C5C45197B3A732E6318EF8B3D073038724098215588BAEADF78063D10CD5553930280612DC8C75A9043614B0BF53557171F4B4FFC2C80E4EFAAA7AD1F38E7", 16)
+RSA_E = 65537
+DER = bytes.fromhex("3031300d060960864801650304020105000420") if sys.version_info[0] >= 3 else "3031300d060960864801650304020105000420".decode("hex")
+
+def readb(path):
+    with open(path, "rb") as h:
+        return h.read()
+
+def verify(payload, signature):
+    digest = hashlib.sha256(payload).digest()
+    k = (RSA_N.bit_length() + 7) // 8
+    if len(signature) != k:
+        return False
+    if sys.version_info[0] >= 3:
+        value = pow(int.from_bytes(signature, "big"), RSA_E, RSA_N)
+        encoded = value.to_bytes(k, "big")
+        ff = b"\xff"; z1 = b"\x00\x01"; z0 = b"\x00"
+    else:
+        value = pow(int(signature.encode("hex"), 16), RSA_E, RSA_N)
+        encoded = ("%0*x" % (k * 2, value)).decode("hex")
+        ff = "\xff"; z1 = "\x00\x01"; z0 = "\x00"
+    tail = DER + digest
+    pad = k - len(tail) - 3
+    return pad >= 8 and encoded == z1 + ff * pad + z0 + tail
+
+def fail(reason):
+    try:
+        with open(LOG, "a") as h:
+            h.write("SECURITY_BLOCK %s\n" % reason)
+    except Exception:
+        pass
+    try:
+        sys.stderr.write("Define MultiBoot security verification failed.\n")
+    except Exception:
+        pass
+    return 126
+
+def main():
+    try:
+        payload = readb(APP)
+        signature = readb(SIG)
+        if not verify(payload, signature):
+            return fail("main-signature")
+        if len(sys.argv) > 1 and sys.argv[1] == "--verify-only":
+            return 0
+        os.execv(sys.executable, [sys.executable, APP] + sys.argv[1:])
+    except Exception as error:
+        return fail(str(error))
+
+if __name__ == "__main__":
+    sys.exit(main())

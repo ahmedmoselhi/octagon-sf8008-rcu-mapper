@@ -1,0 +1,472 @@
+#!/bin/sh
+#
+# Define MultiBoot Audit 0.4
+# Read-only discovery tool for HiSilicon Define/Enigma2 multiboot layouts.
+#
+
+VERSION="0.9"
+REPORT="${DMB_REPORT:-/tmp/define-multiboot-audit.txt}"
+MOUNT_BASE=""
+MOUNT_BASE_REQUESTED="${DMB_MOUNT_BASE:-}"
+CMDLINE_FILE="${DMB_CMDLINE_FILE:-/proc/cmdline}"
+MOUNTS_FILE="${DMB_MOUNTS_FILE:-/proc/mounts}"
+NO_MOUNT="${DMB_NO_MOUNT:-0}"
+BOOT_DIR_OVERRIDE="${DMB_BOOT_DIR:-}"
+ROOT_PARENT_OVERRIDE="${DMB_ROOT_PARENT:-}"
+SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" 2>/dev/null && pwd)"
+EXT4_READER="$SCRIPT_DIR/ext4-read.py"
+
+say()
+{
+	printf '%s\n' "$*" | tee -a "$REPORT"
+}
+
+value_from_cmdline()
+{
+	key="$1"
+	tr "'\"" '  ' < "$CMDLINE_FILE" |
+		sed -n "s/.*\\(^\\|[[:space:]]\\)${key}=\\([^[:space:]]*\\).*/\\2/p" |
+		head -n 1
+}
+
+mounted_at()
+{
+	awk -v point="$1" '$2 == point { print $1; exit }' "$MOUNTS_FILE"
+}
+
+mounted_device_point()
+{
+	awk -v dev="$1" '$1 == dev { print $2; exit }' "$MOUNTS_FILE"
+}
+
+cleanup()
+{
+	[ -n "$MOUNT_BASE" ] || return 0
+	awk -v prefix="$MOUNT_BASE/" \
+		'index($2, prefix) == 1 { print $2 }' "$MOUNTS_FILE" 2>/dev/null |
+		sort -r |
+		while IFS= read -r point; do
+			[ -n "$point" ] && umount "$point" >/dev/null 2>&1
+		done
+	rmdir "$MOUNT_BASE"/* "$MOUNT_BASE" >/dev/null 2>&1 || true
+}
+
+trap cleanup EXIT HUP INT TERM
+
+mount_read_only()
+{
+	dev="$1"
+	name="$2"
+	force_new_mount="${3:-0}"
+
+	current="$(mounted_device_point "$dev")"
+	if [ "$force_new_mount" != "1" ] && [ -n "$current" ]; then
+		printf '%s\n' "$current"
+		return 0
+	fi
+
+	[ "$NO_MOUNT" = "1" ] && return 1
+	[ -b "$dev" ] || return 1
+
+	point="$MOUNT_BASE/$name"
+	mkdir -p "$point" || return 1
+	if [ -n "$(mounted_at "$point")" ]; then
+		printf '%s\n' "$point"
+		return 0
+	fi
+	if mount -o ro "$dev" "$point" >/dev/null 2>&1; then
+		printf '%s\n' "$point"
+		return 0
+	fi
+	return 1
+}
+
+startup_value()
+{
+	file="$1"
+	key="$2"
+	tr "'\"" '  ' < "$file" |
+		sed -n "s/.*\\(^\\|[[:space:]=]\\)${key}=\\([^[:space:]]*\\).*/\\2/p" |
+		head -n 1
+}
+
+image_name_from_dir()
+{
+	root="$1"
+	name=""
+	version=""
+
+	# Never use arbitrary first lines from image-version.  Hardware identity
+	# fields such as box_type=sf8008 are not image names.
+	if [ -f "$root/etc/image-version" ]; then
+		distro="$(sed -n 's/^distro=//p' "$root/etc/image-version" 2>/dev/null | head -n 1 | tr -d '"\r')"
+		creator="$(sed -n 's/^creator=//p' "$root/etc/image-version" 2>/dev/null | head -n 1 | tr -d '"\r')"
+		version="$(sed -n -e 's/^imageversion=//p' -e 's/^version=//p' -e 's/^imagebuild=//p' -e 's/^build=//p' "$root/etc/image-version" 2>/dev/null | head -n 1 | tr -d '"\r')"
+		case "$(printf '%s' "$distro" | tr '[:upper:]' '[:lower:]')" in
+			openatv) name="OpenATV" ;;
+			openpli) name="OpenPLi" ;;
+			openbh) name="OpenBH" ;;
+			egami) name="Egami" ;;
+			opendroid) name="OpenDroid" ;;
+			pure2|pure2*) name="PurE2" ;;
+			define) name="Define" ;;
+			'') name="$creator" ;;
+			*) name="$distro" ;;
+		esac
+	fi
+
+	if [ -f "$root/etc/os-release" ]; then
+		if [ -z "$name" ]; then
+			name="$(sed -n -e 's/^PRETTY_NAME=//p' -e 's/^NAME=//p' "$root/etc/os-release" 2>/dev/null | head -n 1 | tr -d '"\r')"
+		fi
+		if [ -z "$version" ]; then
+			version="$(sed -n -e 's/^VERSION_ID=//p' -e 's/^VERSION=//p' "$root/etc/os-release" 2>/dev/null | head -n 1 | tr -d '"\r')"
+		fi
+	fi
+
+	if [ -z "$name" ] && [ -f "$root/etc/issue" ]; then
+		name="$(sed -n '1p' "$root/etc/issue" 2>/dev/null | tr -d '\r' | sed 's/\\n.*$//;s/^[[:space:]]*//;s/[[:space:]]*$//')"
+	fi
+
+	case "$name" in
+		box_type=*|machine_name=*|machine_brand=*|machinemake=*|version=*|build=*|target=*) name="" ;;
+	esac
+
+	[ -n "$name" ] || name="Bilinmeyen imaj / Unknown image"
+	# Keep image family and release distinguishable when multiple versions
+	# of the same Enigma2 distribution coexist in eMMC.
+	if [ -n "$version" ]; then
+		case "$name" in
+			*"$version"*) ;;
+			*) name="$name $version" ;;
+		esac
+	fi
+	printf '%s\n' "$name"
+}
+
+
+image_identity_from_dir()
+{
+	root="$1"
+	for rel in etc/image-version etc/os-release etc/issue; do
+		path="$root/$rel"
+		[ -f "$path" ] || continue
+		if command -v sha256sum >/dev/null 2>&1; then
+			sha="$(sha256sum "$path" 2>/dev/null | awk '{print $1}')"
+			if [ -n "$sha" ]; then
+				IDENTITY_SOURCE="$rel"
+				IDENTITY_SHA256="$sha"
+				return 0
+			fi
+		fi
+	done
+	IDENTITY_SOURCE=""
+	IDENTITY_SHA256=""
+	return 1
+}
+
+detect_kind()
+{
+	root="$1"
+	if [ -x "$root/usr/bin/enigma2" ]; then
+		printf '%s\n' "Enigma2"
+	elif [ -x "$root/usr/bin/bianbiang" ]; then
+		printf '%s\n' "Define"
+	else
+		printf '%s\n' "Unknown"
+	fi
+}
+
+raw_ext4_probe()
+{
+	dev="$1"
+	rootsubdir="$2"
+	[ -x "$EXT4_READER" ] || return 1
+	python_cmd=""
+	for candidate in python3 python2.7 python; do
+		if command -v "$candidate" >/dev/null 2>&1; then
+			python_cmd="$(command -v "$candidate")"
+			break
+		fi
+	done
+	[ -n "$python_cmd" ] || return 1
+	[ -b "$dev" ] || return 1
+
+	probe_output="$("$python_cmd" "$EXT4_READER" probe \
+		"$dev" "$rootsubdir" 2>/dev/null)"
+	probe_type="$(printf '%s\n' "$probe_output" |
+		sed -n 's/^TYPE=//p' | head -n 1)"
+	probe_name="$(printf '%s\n' "$probe_output" |
+		sed -n 's/^NAME=//p' | head -n 1)"
+	probe_identity_source="$(printf '%s\n' "$probe_output" |
+		sed -n 's/^IDENTITY_SOURCE=//p' | head -n 1)"
+	probe_identity_sha256="$(printf '%s\n' "$probe_output" |
+		sed -n 's/^IDENTITY_SHA256=//p' | head -n 1)"
+	[ -n "$probe_type" ] || return 1
+	RAW_KIND="$probe_type"
+	RAW_NAME="${probe_name:-Bilinmeyen imaj / Unknown image}"
+	probe_allinone="$(printf '%s\n' "$probe_output" |
+		sed -n 's/^ALLINONE=//p' | head -n 1)"
+	RAW_IDENTITY_SOURCE="$probe_identity_source"
+	RAW_IDENTITY_SHA256="$probe_identity_sha256"
+	RAW_ALLINONE="${probe_allinone:-no}"
+	[ "$RAW_KIND" != "Unknown" ]
+}
+
+find_boot_dir()
+{
+	if [ -n "$BOOT_DIR_OVERRIDE" ] && [ -d "$BOOT_DIR_OVERRIDE" ]; then
+		printf '%s\n' "$BOOT_DIR_OVERRIDE"
+		return 0
+	fi
+
+	existing="$(mounted_at /boot)"
+	if [ -n "$existing" ] && [ -d /boot ]; then
+		printf '%s\n' "/boot"
+		return 0
+	fi
+
+	seen=" "
+	for dev in \
+		/dev/mmcblk0p3 \
+		/dev/mmcblk0p4 \
+		/dev/mmcblk0p1 \
+		/dev/mmcblk1p3 \
+		/dev/mmcblk1p1 \
+		$(for sysdev in /sys/class/block/*; do
+			[ -f "$sysdev/partition" ] || continue
+			printf '/dev/%s\n' "${sysdev##*/}"
+		done)
+	do
+		case "$seen" in
+			*" $dev "*) continue ;;
+		esac
+		seen="$seen$dev "
+		point="$(mount_read_only "$dev" "boot-$(basename "$dev")")" || continue
+		if [ -f "$point/STARTUP" ] ||
+		   [ -f "$point/STARTUP_1" ] ||
+		   [ -f "$point/STARTUP_LINUX_1" ] ||
+		   [ -f "$point/STARTUP_RECOVERY" ]; then
+			printf '%s\n' "$point"
+			return 0
+		fi
+	done
+	return 1
+}
+
+root_parent_for()
+{
+	dev="$1"
+	active_root="$2"
+	if [ -n "$ROOT_PARENT_OVERRIDE" ] &&
+	   [ -d "$ROOT_PARENT_OVERRIDE" ]; then
+		printf '%s\n' "$ROOT_PARENT_OVERRIDE"
+		return 0
+	fi
+
+	if [ "$dev" = "$active_root" ]; then
+		# A rootsubdir boot exposes only the selected directory as /. Force a
+		# second, read-only mount of the parent partition so sibling root
+		# subdirectories are visible.
+		mount_read_only "$dev" "root-$(basename "$dev")" 1
+		return $?
+	fi
+	mount_read_only "$dev" "root-$(basename "$dev")" 0
+}
+
+scan_startups()
+{
+	boot_dir="$1"
+	active_root="$2"
+	active_subdir="$3"
+	found=0
+	bootable=0
+	stale=0
+
+	for startup in \
+		"$boot_dir"/STARTUP_[0-9]* \
+		"$boot_dir"/STARTUP_LINUX_[0-9]*
+	do
+		[ -f "$startup" ] || continue
+		found=$((found + 1))
+		startup_name="$(basename "$startup")"
+		slot="$(printf '%s\n' "$startup_name" |
+			sed 's/^STARTUP_LINUX_//;s/^STARTUP_//')"
+		rootdev="$(startup_value "$startup" root)"
+		rootsubdir="$(startup_value "$startup" rootsubdir)"
+		kernel="$(startup_value "$startup" kernel)"
+		userdatasubdir="$(startup_value "$startup" userdatasubdir)"
+
+		# Novaler may expose the Android->Enigma2 bridge as STARTUP_LINUX_5
+		# or STARTUP_5 depending on the boot-record lifecycle.  Neither name
+		# alone proves a bridge; exclude only the exact proven topology:
+		# Android boot record present, Linux bridge roots on the Android e2tv
+		# partition, and it borrows linuxkernel1.  Do not hide ordinary Slot 5
+		# records on receivers that genuinely provide a fifth native slot.
+		case "$startup_name" in
+			STARTUP_LINUX_5|STARTUP_5)
+				if [ -f "$boot_dir/STARTUP_ANDROID" ] &&
+				   grep -q 'bootcmd_android' "$boot_dir/STARTUP_ANDROID" 2>/dev/null &&
+				   [ "$rootdev" = "/dev/mmcblk0p15" ] &&
+				   [ "$rootsubdir" = "linuxrootfs5" ] &&
+				   [ "$kernel" = "/dev/mmcblk0p19" ]; then
+					found=$((found - 1))
+					say "ANDROID_E2_BRIDGE_SLOT=$slot"
+					say "  bridge_startup=$startup"
+					say "  bridge_startup_name=$startup_name"
+					say "  bridge_state=ANDROID_ONLY"
+					continue
+				fi
+				;;
+		esac
+
+		state=""
+		kind="Unknown"
+		name="Bilinmeyen imaj / Unknown image"
+		identity_source=""
+		identity_sha256=""
+		allinone="no"
+
+		if [ "$rootdev" = "$active_root" ] &&
+		   [ "$rootsubdir" = "$active_subdir" ]; then
+			state="ACTIVE"
+			bootable=$((bootable + 1))
+			kind="$(detect_kind /)"
+			name="$(image_name_from_dir /)"
+			image_identity_from_dir / >/dev/null 2>&1 || true
+			identity_source="$IDENTITY_SOURCE"
+			identity_sha256="$IDENTITY_SHA256"
+			[ -f /etc/redflag/allinone-define.json ] && allinone="yes"
+		else
+			parent="$(root_parent_for "$rootdev" "$active_root")"
+			if [ -n "$parent" ]; then
+				if [ -n "$rootsubdir" ]; then
+					image_root="$parent/$rootsubdir"
+				else
+					image_root="$parent"
+				fi
+				if [ -d "$image_root" ]; then
+					kind="$(detect_kind "$image_root")"
+					name="$(image_name_from_dir "$image_root")"
+					image_identity_from_dir "$image_root" >/dev/null 2>&1 || true
+					identity_source="$IDENTITY_SOURCE"
+					identity_sha256="$IDENTITY_SHA256"
+					[ -f "$image_root/etc/redflag/allinone-define.json" ] && allinone="yes"
+					if [ "$kind" = "Unknown" ]; then
+						state="NO_SUPPORTED_IMAGE"
+						stale=$((stale + 1))
+					else
+						bootable=$((bootable + 1))
+					fi
+				else
+					state="MISSING_ROOT"
+					stale=$((stale + 1))
+				fi
+			else
+				if raw_ext4_probe "$rootdev" "$rootsubdir"; then
+					state="AVAILABLE_RAW_READ"
+					kind="$RAW_KIND"
+					name="$RAW_NAME"
+					identity_source="$RAW_IDENTITY_SOURCE"
+					identity_sha256="$RAW_IDENTITY_SHA256"
+					allinone="${RAW_ALLINONE:-no}"
+					bootable=$((bootable + 1))
+				else
+					state="UNREADABLE_ROOT"
+					stale=$((stale + 1))
+				fi
+			fi
+		fi
+
+		say "SLOT=$slot"
+		say "  startup=$startup"
+		say "  startup_name=$startup_name"
+		say "  state=${state:-AVAILABLE}"
+		say "  type=$kind"
+		say "  name=$name"
+		say "  root=$rootdev"
+		say "  rootsubdir=$rootsubdir"
+		say "  kernel=$kernel"
+		say "  userdatasubdir=$userdatasubdir"
+		say "  identity_source=$identity_source"
+		say "  identity_sha256=$identity_sha256"
+		say "  allinone=$allinone"
+	done
+
+	android_startup="$boot_dir/STARTUP_ANDROID"
+	if [ -f "$android_startup" ] &&
+	   grep -q 'bootcmd_android' "$android_startup" 2>/dev/null; then
+		say "ANDROID=AVAILABLE"
+		say "  startup=$android_startup"
+		say "  startup_name=STARTUP_ANDROID"
+	else
+		say "ANDROID=NOT_FOUND"
+	fi
+
+	if [ -f "$boot_dir/STARTUP_RECOVERY" ]; then
+		say "RECOVERY=AVAILABLE"
+		say "  startup=$boot_dir/STARTUP_RECOVERY"
+	else
+		say "RECOVERY=NOT_FOUND"
+	fi
+
+	say "STARTUP_RECORD_COUNT=$found"
+	say "BOOTABLE_SLOT_COUNT=$bootable"
+	say "STALE_OR_UNAVAILABLE_COUNT=$stale"
+}
+
+run_audit()
+{
+	: > "$REPORT" || {
+		printf 'Rapor oluşturulamadı / Cannot create report: %s\n' "$REPORT" >&2
+		exit 1
+	}
+	if [ -n "$MOUNT_BASE_REQUESTED" ]; then
+		mkdir -p "$MOUNT_BASE_REQUESTED" || exit 1
+		MOUNT_BASE="$(readlink -f "$MOUNT_BASE_REQUESTED" 2>/dev/null)"
+	else
+		MOUNT_BASE="$(mktemp -d /tmp/define-multiboot-audit-mounts.XXXXXX 2>/dev/null)"
+		if [ -z "$MOUNT_BASE" ]; then
+			MOUNT_BASE="/tmp/define-multiboot-audit-mounts.$(date +%s 2>/dev/null).$$"
+			mkdir -p "$MOUNT_BASE" || exit 1
+		fi
+		MOUNT_BASE="$(readlink -f "$MOUNT_BASE" 2>/dev/null)"
+	fi
+	[ -n "$MOUNT_BASE" ] || exit 1
+
+	active_root="$(value_from_cmdline root)"
+	active_subdir="$(value_from_cmdline rootsubdir)"
+	active_kernel="$(value_from_cmdline kernel)"
+	active_userdata="$(value_from_cmdline userdatasubdir)"
+	machine="$(value_from_cmdline MACHINEBUILD)"
+	oem="$(value_from_cmdline OEM)"
+	model="$(value_from_cmdline MODEL)"
+
+	say "DEFINE_MULTIBOOT_AUDIT_VERSION=$VERSION"
+	say "MODE=READ_ONLY"
+	say "DATE=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)"
+	say "MACHINEBUILD=$machine"
+	say "OEM=$oem"
+	say "MODEL=$model"
+	say "ACTIVE_ROOT=$active_root"
+	say "ACTIVE_ROOTSUBDIR=$active_subdir"
+	say "ACTIVE_KERNEL=$active_kernel"
+	say "ACTIVE_USERDATASUBDIR=$active_userdata"
+
+	boot_dir="$(find_boot_dir)"
+	if [ -z "$boot_dir" ]; then
+		say "BOOT_STATUS=NOT_FOUND"
+		say "RESULT=UNSUPPORTED_OR_UNDETECTED_LAYOUT"
+		return 2
+	fi
+
+	say "BOOT_STATUS=FOUND"
+	say "BOOT_DIR=$boot_dir"
+	scan_startups "$boot_dir" "$active_root" "$active_subdir"
+	say "RESULT=READ_ONLY_AUDIT_COMPLETE"
+	say "REPORT=$REPORT"
+	return 0
+}
+
+run_audit
+exit $?

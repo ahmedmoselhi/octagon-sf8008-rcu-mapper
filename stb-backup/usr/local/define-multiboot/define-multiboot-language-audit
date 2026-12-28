@@ -1,0 +1,17 @@
+#!/bin/sh
+set -u
+echo "===== LANGUAGE AUDIT ====="
+for f in /usr/local/define-multiboot/language /home/gx/language /home/gx/etc/language /home/gx/local/language /data/gx/language /data/gx/sys_info /home/gx/sys_info; do
+  echo "--- $f ---"
+  if [ -f "$f" ]; then
+    ls -l "$f"
+    case "$f" in
+      *sys_info) wc -c "$f"; sha256sum "$f" 2>/dev/null || true; od -x "$f" 2>/dev/null | head -n 48 ;;
+      *) cat "$f" ;;
+    esac
+  else
+    echo YOK
+  fi
+done
+echo "--- environment ---"
+env | grep -E '^(LANG|LANGUAGE|LC_)=' || true

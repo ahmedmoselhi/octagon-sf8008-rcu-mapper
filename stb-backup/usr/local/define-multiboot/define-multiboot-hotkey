@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+from __future__ import print_function
+
+import fcntl
+import glob
+import json
+import os
+import select
+import struct
+import subprocess
+import sys
+import time
+
+INPUT_GLOB = "/dev/input/event*"
+APP_PATH = "/usr/local/define-multiboot/define-multiboot-guard"
+MENU_KEYS_PATH = "/data/define-multiboot-menu-keys"
+DEFAULT_MENU_KEYS = (11, 139)
+UCLAN_MENU_KEYS = (116, 139)
+SYSTEM_INFO_PATHS = ("/data/gx/sys_info", "/home/gx/sys_info")
+ALLINONE_MANIFEST_PATH = "/etc/redflag/allinone-define.json"
+ALLINONE_CURRENT_PATH = "/usr/local/profiles/.allinone/current"
+LOG_PATH = "/tmp/define-multiboot-hotkey.log"
+EVIOCGRAB = 0x40044590
+DEVNULL = open(os.devnull, "r+b")
+MONOTONIC = getattr(time, "monotonic", time.time)
+
+
+def allinone_active_profile():
+    """Return a manifest-validated active All In One profile id, or ''."""
+    try:
+        with open(ALLINONE_MANIFEST_PATH, "r") as handle:
+            manifest = json.load(handle)
+        if (not isinstance(manifest, dict) or
+                manifest.get("format") != "redflag-allinone-define" or
+                int(manifest.get("schema") or 0) != 1):
+            return ""
+        profiles = manifest.get("profiles")
+        if not isinstance(profiles, list) or not profiles:
+            return ""
+        ids = []
+        seen = set()
+        for item in profiles:
+            if not isinstance(item, dict):
+                return ""
+            pid = str(item.get("id") or "").strip()
+            folded = pid.lower()
+            if not pid or folded in seen:
+                return ""
+            seen.add(folded); ids.append(pid)
+        with open(ALLINONE_CURRENT_PATH, "r") as handle:
+            current = handle.read(256).strip()
+        matches = [pid for pid in ids if pid.lower() == current.lower()]
+        return matches[0] if len(matches) == 1 else ""
+    except (IOError, OSError, ValueError, TypeError):
+        return ""
+
+
+def automatic_menu_keys():
+    """Pick menu keys by PROFILE CONTENT, never by profile name.  A profile may
+    be named 'Uclan' yet carry non-Uclan (e.g. Densy) content whose remote emits
+    the default menu key.  Only the genuine Uclan sys_info version signatures
+    below select the Uclan key set (each Uclan version matched by its own
+    content); everything else falls through to the default menu keys."""
+    for path in SYSTEM_INFO_PATHS:
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(640)
+        except IOError:
+            continue
+        if (len(data) == 639 and
+                data[48:50] in (b"\x45\x34", b"\xe8\x0b")):
+            return UCLAN_MENU_KEYS, "profile:uclan-639"
+    return DEFAULT_MENU_KEYS, "default"
+
+
+def menu_keys():
+    try:
+        with open(MENU_KEYS_PATH, "r") as handle:
+            raw = handle.read(128)
+        values = []
+        for token in raw.replace(",", " ").split():
+            number = int(token)
+            if 1 <= number <= 767 and number not in values:
+                values.append(number)
+        if values:
+            return tuple(values), "override"
+    except (IOError, OSError, ValueError):
+        pass
+    return automatic_menu_keys()
+
+
+def log(message):
+    try:
+        with open(LOG_PATH, "a") as handle:
+            handle.write("%s %s\n" % (
+                time.strftime("%Y-%m-%d %H:%M:%S"), message))
+    except IOError:
+        pass
+
+
+def input_paths():
+    def key(path):
+        try:
+            return int(path.rsplit("event", 1)[1])
+        except Exception:
+            return 9999
+    return sorted(glob.glob(INPUT_GLOB), key=key)
+
+
+def main():
+    event_format = "llHHI"
+    event_size = struct.calcsize(event_format)
+    pressed_at = {}
+    triggered = {}
+    child = None
+    fds = {}
+    grabbed_fd = None
+    last_scan = 0.0
+    accepted_menu_keys = DEFAULT_MENU_KEYS
+    menu_key_source = "default"
+
+    def close_fd(fd):
+        path = fds.pop(fd, None)
+        pressed_at.pop(fd, None)
+        triggered.pop(fd, None)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        if path:
+            log("INPUT_CLOSED %s" % path)
+
+    def rescan(force=False):
+        nonlocal_values = None  # Python 2 compatibility: state changed in-place only.
+        existing = set(fds.values())
+        for path in input_paths():
+            if path in existing:
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError as error:
+                log("INPUT_OPEN_FAILED %s %s" % (path, error))
+                continue
+            fds[fd] = path
+            pressed_at[fd] = None
+            triggered[fd] = False
+            log("INPUT_OPENED %s" % path)
+
+    while True:
+        if child is not None and child.poll() is not None:
+            log("APP_EXIT RC=%s" % child.returncode)
+            child = None
+
+        now = MONOTONIC()
+        if not fds or now - last_scan >= 2.0:
+            old_keys, old_source = accepted_menu_keys, menu_key_source
+            accepted_menu_keys, menu_key_source = menu_keys()
+            if (accepted_menu_keys != old_keys or menu_key_source != old_source or
+                    not fds):
+                log("MENU_KEYS %s SOURCE=%s" % (
+                    ",".join(str(value) for value in accepted_menu_keys),
+                    menu_key_source))
+            rescan(force=not fds)
+            last_scan = now
+        if not fds:
+            time.sleep(1)
+            continue
+
+        try:
+            ready, _, _ = select.select(list(fds.keys()), [], [], 1)
+        except (OSError, select.error) as error:
+            log("INPUT_SELECT_FAILED %s" % error)
+            for fd in list(fds.keys()):
+                try:
+                    os.fstat(fd)
+                except OSError:
+                    close_fd(fd)
+            time.sleep(0.25)
+            continue
+
+        for fd in list(ready):
+            path = fds.get(fd, "")
+            try:
+                data = os.read(fd, event_size * 32)
+                if not data:
+                    raise OSError(19, "No such device")
+            except OSError as error:
+                log("INPUT_READ_FAILED %s %s" % (path, error))
+                if grabbed_fd == fd:
+                    try:
+                        fcntl.ioctl(fd, EVIOCGRAB, 0)
+                    except OSError:
+                        pass
+                    grabbed_fd = None
+                close_fd(fd)
+                continue
+
+            for offset in range(0, len(data) - event_size + 1, event_size):
+                _, _, event_type, code, value = struct.unpack(
+                    event_format, data[offset:offset + event_size])
+                if event_type != 1 or code not in accepted_menu_keys:
+                    continue
+                if value == 1:
+                    pressed_at[fd] = MONOTONIC()
+                    triggered[fd] = False
+                elif value == 2:
+                    if triggered.get(fd) or child is not None:
+                        continue
+                    if grabbed_fd is None:
+                        try:
+                            fcntl.ioctl(fd, EVIOCGRAB, 1)
+                            grabbed_fd = fd
+                            log("MENU_REPEAT_GRABBED CODE=%d INPUT=%s" % (code, path))
+                        except OSError as error:
+                            log("MENU_GRAB_FAILED %s %s" % (path, error))
+                    if pressed_at.get(fd) is not None:
+                        triggered[fd] = True
+                        if child is None and os.path.isfile(APP_PATH):
+                            log("LONG_MENU_TRIGGER CODE=%d INPUT=%s" % (code, path))
+                            env = os.environ.copy()
+                            if path:
+                                env["REDFLAG_DMB_INPUT"] = path
+                            child = subprocess.Popen(
+                                [sys.executable, APP_PATH, "--hotkey"],
+                                stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL,
+                                close_fds=True, env=env)
+                            time.sleep(0.25)
+                            if grabbed_fd == fd:
+                                try:
+                                    fcntl.ioctl(fd, EVIOCGRAB, 0)
+                                except OSError:
+                                    pass
+                                grabbed_fd = None
+                elif value == 0:
+                    if grabbed_fd == fd:
+                        try:
+                            fcntl.ioctl(fd, EVIOCGRAB, 0)
+                        except OSError:
+                            pass
+                        grabbed_fd = None
+                    pressed_at[fd] = None
+                    triggered[fd] = False
+
+
+if __name__ == "__main__":
+    main()
