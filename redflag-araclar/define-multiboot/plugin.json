@@ -1,0 +1,14 @@
+{
+  "format": "redflag-eklenti",
+  "schema": 1,
+  "id": "define-multiboot",
+  "name": "Define MultiBoot",
+  "version": "1.0.0",
+  "author": "RedFlag",
+  "description": "Define MultiBoot'u açar (imaj seçimi / çoklu önyükleme).",
+  "type": "app",
+  "run": "run.sh",
+  "icon": "icon.png",
+  "min_core": "0.3.0",
+  "platforms": ["define"]
+}

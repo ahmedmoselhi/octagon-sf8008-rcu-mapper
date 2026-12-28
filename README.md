@@ -41,6 +41,7 @@ copy/paste procedure (RCU mapper + WiFi GPIO0 fix, no HTTP server).
 | `define-multiboot-hotkey.init` | `/etc/init.d/define-multiboot-hotkey` | Init script for the optional hotkey daemon |
 | `SF8008_mapper_guide.md` | - | User guide |
 | `FRESH_IMAGE_INSTALL.md` | - | Fresh image install from PC to STB via Telnet copy/paste |
+| `redflag-araclar/DEFINE_MULTIBOOT_LAUNCHER.md` | - | RedFlag Araçlar plugin: Apps-menu launcher for Define MultiBoot (fresh image install) |
 
 `stb-backup/` is an exact path-preserving snapshot of every live file used by
 the mapper on the STB (with `SHA256SUMS` and `SYMLINKS.txt`).
