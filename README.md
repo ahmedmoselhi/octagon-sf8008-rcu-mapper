@@ -98,6 +98,9 @@ python3 /etc/sf8008-remote-mapper.py uninstall
 - Very hard restriction in the mapper: a pending action is never flushed
   (emitted again) if it was already emitted via an EV_KEY. Each physical
   key press translates to exactly one action.
+- When a mapped raw scan is followed by its raw EV_KEY (the kernel keymap
+  already turned the scan into that keycode), the mapper does not emit the
+  action again; only the raw EV_KEY path is used.
 - Duplicate raw scan frames (same scan within `SCAN_DEDUP_WINDOW`, 0.1 s)
   are ignored at ingestion; each physical key press is translated once.
 - `CONTEXT` is mapped to `OPERATION`, which is defined as `WEB:option` because

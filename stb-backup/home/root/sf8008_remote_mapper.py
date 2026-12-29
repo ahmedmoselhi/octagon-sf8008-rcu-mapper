@@ -625,14 +625,15 @@ class Router:
         elif kind == EV_KEY and code != SYNTHETIC_KEY:
             if value == 1 and self.pending is not None:
                 action = self.pending
-                if code in self.active:
-                    self.emit(self.active.pop(code), 0)
+                # The raw EV_KEY (delivered via the kernel keymap for a
+                # mapped scan) already produces this action; the mapper
+                # must not emit it again. Only track the pairing.
+                self.active.pop(code, None)
                 self.active[code] = action
-                self.emit(action, 1)
             elif value == 2 and code in self.active:
-                self.emit(self.active[code], 2)
+                pass
             elif value == 0 and code in self.active:
-                self.emit(self.active.pop(code), 0)
+                self.active.pop(code, None)
             self.pending = None
 
     def reset(self):
