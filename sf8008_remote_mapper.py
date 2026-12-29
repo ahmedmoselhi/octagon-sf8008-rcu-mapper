@@ -78,6 +78,9 @@ LOCK = "/tmp/sf8008-bridge.lock"
 # The GUI ignores translated frames for about 0.2 s after a raw frame, so
 # hold events briefly before feeding them to the router.
 TRANSLATE_DELAY = 0.15
+# Very hard restriction: ignore duplicate raw scan frames arriving within
+# this window; each physical key press is translated exactly once.
+SCAN_DEDUP_WINDOW = 0.1
 EVENT = struct.Struct("@llHHi")
 EV_KEY, EV_MSC, MSC_SCAN = 1, 4, 4
 SYNTHETIC_KEY = 467
@@ -757,6 +760,7 @@ def run_bridge(args):
         signal.signal(signal.SIGINT, stop)
         router = Router(mapping, emit)
         queued = []
+        last_scan_time = {}
         next_device_check = next_keymap_check = 0.0
         while running[0]:
             now = time.monotonic()
@@ -790,6 +794,13 @@ def run_bridge(args):
                     except BlockingIOError:
                         events = []
                     for event in events:
+                        (_, _, kind, code, value) = event
+                        if kind == EV_MSC and code == MSC_SCAN:
+                            scan = value & 0xFFFFFFFF
+                            t = time.monotonic()
+                            if scan in last_scan_time and t - last_scan_time[scan] < SCAN_DEDUP_WINDOW:
+                                continue
+                            last_scan_time[scan] = t
                         queued.append((now, event))
                 while queued and now - queued[0][0] >= TRANSLATE_DELAY:
                     _, (_, _, kind, code, value) = queued.pop(0)
