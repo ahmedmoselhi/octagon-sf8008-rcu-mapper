@@ -8,4 +8,5 @@
 #
 # By default this script does nothing.
 
+/usr/bin/python3 /etc/sf8008-keymap.py >> /tmp/sf8008-keymap.log 2>&1
 exit 0

@@ -8,6 +8,7 @@
 #
 # By default this script does nothing.
 
+/usr/bin/python3 /etc/sf8008-keymap.py >> /tmp/sf8008-keymap.log 2>&1
 # Power on the internal RTL8192EU WiFi module (WL power enable = GPIO0)
 if [ -d /sys/class/gpio ]; then
     echo 0 > /sys/class/gpio/export 2>/dev/null || true
