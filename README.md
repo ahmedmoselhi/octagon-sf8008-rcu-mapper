@@ -91,6 +91,10 @@ python3 /etc/sf8008-remote-mapper.py uninstall
   without that delay.
 - Duplicate presses within 150 ms are debounced, and only one native scan is
   emitted per press; repeats (`EV_KEY` value 2) are passed through.
+- Translated frames (scans with address `0x09D1xxxx`) are **not** mapped to
+  EV_KEY codes; only the 39 raw Octagon scans are. This prevents the GUI from
+  seeing the mapper's emitted frames as extra key presses (each physical
+  RCU key acts exactly once).
 - `CONTEXT` is mapped to `OPERATION`, which is defined as `WEB:option` because
   no native IR command opens the Operation popup.
 - F1-F4 map to `RAW:0x69`-`RAW:0x72`. Downstream scripts can match the
