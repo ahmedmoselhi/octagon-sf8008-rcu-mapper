@@ -85,12 +85,21 @@ python3 /etc/sf8008-remote-mapper.py uninstall
 
 ## Behavior notes
 
-- The GUI ignores translated frames for ~0.2 s after a raw frame, so the
-  mapper holds input events for 0.15 s (`TRANSLATE_DELAY`) in GUI mode. Apps
-  read the `EV_KEY` path directly through the kernel keymap, so they respond
-  without that delay.
+- Legacy images: the GUI ignores translated frames for ~0.2 s after a raw
+  frame, so the mapper holds input events for 0.15 s (`TRANSLATE_DELAY`) in
+  GUI mode. Apps read the `EV_KEY` path directly through the kernel keymap, so
+  they respond without that delay.
+- Define All-In-One images are detected by `/etc/redflag/allinone-define.json`
+  (`"format": "redflag-allinone-define"`, `"schema": 1`). Their profile GUIs
+  (`Gazal`, `Octagon`, `Spider-Pro`, `Titan`) ignore raw `EV_KEY` events and
+  only act on native `0x09D1xxxx` scans. In native mode the mapper waits until
+  raw scans have been quiet for 0.28 s (`NATIVE_QUIET_DELAY`; measured
+  post-scan ignore window is ~0.2 s), then emits one native press/release pair
+  (`NATIVE_RELEASE_DELAY` 0.06 s) per physical press. A missing or invalid
+  manifest keeps the legacy behavior.
 - Duplicate presses within 150 ms are debounced, and only one native scan is
-  emitted per press; repeats (`EV_KEY` value 2) are passed through.
+  emitted per press. In native mode, repeats (`EV_KEY` value 2) are ignored so
+  a held key still produces exactly one action.
 - Translated frames (scans with address `0x09D1xxxx`) are **not** mapped to
   EV_KEY codes; only the 39 raw Octagon scans are. This prevents the GUI from
   seeing the mapper's emitted frames as extra key presses (each physical

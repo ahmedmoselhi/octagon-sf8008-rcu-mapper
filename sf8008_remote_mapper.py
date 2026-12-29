@@ -81,6 +81,12 @@ TRANSLATE_DELAY = 0.15
 # Very hard restriction: ignore duplicate raw scan frames arriving within
 # this window; each physical key press is translated exactly once.
 SCAN_DEDUP_WINDOW = 0.1
+# Define All-In-One profile GUIs ignore raw EV_KEY events and only accept
+# native scans.  They also drop frames that arrive within roughly 0.2 s after
+# a raw scan, so native mode holds each action until raw scans have been quiet
+# for this long.  Keep a safety margin over the measured ~0.2 s window.
+NATIVE_QUIET_DELAY = 0.28
+NATIVE_RELEASE_DELAY = 0.06
 EVENT = struct.Struct("@llHHi")
 EV_KEY, EV_MSC, MSC_SCAN = 1, 4, 4
 SYNTHETIC_KEY = 467
@@ -97,6 +103,14 @@ KEYMAP_SENTINEL_SCAN = 0x05FA0000 | (0x02 << 8) | (0x02 ^ 255)
 KEYMAP_SENTINEL_KEY = 108
 RC_LOCAL = Path("/etc/rc.local")
 RC_HOOK = "/usr/bin/python3 /etc/sf8008-keymap.py >> /tmp/sf8008-keymap.log 2>&1"
+# The Define All-In-One image selects one of several profile GUIs (bianbiang)
+# from /usr/local/profiles/.runtime.  Those profile GUI binaries read native
+# 0x09D1xxxx EV_MSC scans and ignore raw EV_KEY keycodes, so they need the
+# mapper's translated frames even when the raw EV_KEY arrives.  Older images
+# react to the raw EV_KEY path directly, so they must not also receive the
+# translated native action.
+ALLINONE_MANIFEST = Path("/etc/redflag/allinone-define.json")
+ALLINONE_FORMAT = "redflag-allinone-define"
 START_TEXT = (
     '#!/usr/bin/python3\n'
     '"""Start the SF8008 remote mapper."""\n'
@@ -201,6 +215,12 @@ def apply():
             changes.append((scan,old))
             if ctl(0x80284504,scan)!=key:
                 raise RuntimeError('Verification failed for %08x'%scan)
+        # Clear any keycode mappings for translated (0x09D1xxxx) scans.
+        # The GUI must only see the raw EV_KEY path; translated frames
+        # emitted by the mapper must not become extra key presses.
+        for cmd in range(256):
+            scan=0x09d10000 | (cmd<<8) | (cmd^255)
+            ctl(0x40284504,scan,0)
         print('Mapped %d Octagon buttons on %s'%(len(KEYS),paths[0]))
     except Exception:
         for scan,old in reversed(changes):
@@ -647,6 +667,88 @@ class Router:
         self.active.clear()
 
 
+class NativeRouter:
+    """Schedule native actions for profile GUIs that ignore raw EV_KEY events.
+
+    These GUIs only act on native 0x09D1 scans and drop scans arriving within
+    about 0.2 s after a raw scan.  Queue one action per physical press and emit
+    its native press/release pair only after the raw scan stream is quiet.
+    """
+    def __init__(self, mapping, emit,
+                 quiet_delay=NATIVE_QUIET_DELAY,
+                 release_delay=NATIVE_RELEASE_DELAY):
+        self.mapping = mapping
+        self.emit = emit
+        self.quiet_delay = quiet_delay
+        self.release_delay = release_delay
+        self.pending = None
+        self.active = {}
+        self.queued = []
+        self.last_scan_at = 0.0
+        self.has_scan = False
+        self.releasing = None
+        self.release_at = 0.0
+        self.released_action = None
+        self.released_at = 0.0
+
+    def note_raw_scan(self, now):
+        """Record every raw scan, including duplicate frames dropped upstream."""
+        self.last_scan_at = now
+        self.has_scan = True
+
+    def feed(self, kind, code, value, now):
+        if kind == EV_MSC and code == MSC_SCAN:
+            self.note_raw_scan(now)
+            action = self.mapping.get(value & 0xFFFFFFFF)
+            # Some receivers report the release scan just after the release
+            # EV_KEY.  Do not treat that trailing scan as a new scan-only press.
+            if (action is not None
+                    and action == self.released_action
+                    and now - self.released_at < 0.08):
+                return
+            if action is not None and action not in self.active.values():
+                self.pending = action
+        elif kind == EV_KEY and code != SYNTHETIC_KEY:
+            if value == 1 and self.pending is not None:
+                self.active[code] = self.pending
+                self.queued.append(self.pending)
+                self.pending = None
+            elif value == 0 and code in self.active:
+                self.released_action = self.active.pop(code)
+                self.released_at = now
+
+    def flush(self, now):
+        if self.releasing is not None and now >= self.release_at:
+            action = self.releasing
+            self.releasing = None
+            self.emit(action, 0)
+        if not self.has_scan:
+            return
+        if self.pending is not None and now - self.last_scan_at >= self.quiet_delay:
+            # A scan without a paired EV_KEY (for example F1-F4 or CONTEXT).
+            self.queued.append(self.pending)
+            self.pending = None
+        if (self.releasing is None and self.queued
+                and now - self.last_scan_at >= self.quiet_delay):
+            action = self.queued.pop(0)
+            self.emit(action, 1)
+            self.releasing = action
+            self.release_at = now + self.release_delay
+
+    def reset(self):
+        self.pending = None
+        self.active.clear()
+        self.queued.clear()
+        self.releasing = None
+        self.released_action = None
+        self.released_at = 0.0
+
+    def close(self):
+        if self.releasing is not None:
+            self.emit(self.releasing, 0)
+        self.reset()
+
+
 def keymap_ok(fd):
     buf = bytearray(struct.pack(KEYMAP_FMT, 0, 4, 0, 0,
                                 struct.pack("=I", KEYMAP_SENTINEL_SCAN)))
@@ -657,6 +759,18 @@ def keymap_ok(fd):
     return struct.unpack(KEYMAP_FMT, buf)[3] == KEYMAP_SENTINEL_KEY
 
 
+def native_frames_required(manifest_path=ALLINONE_MANIFEST):
+    """Detect Define All-In-One profile GUIs that ignore raw EV_KEY events."""
+    try:
+        with Path(manifest_path).open() as handle:
+            manifest = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    return (isinstance(manifest, dict)
+            and manifest.get("format") == ALLINONE_FORMAT
+            and manifest.get("schema") == 1)
+
+
 def run_bridge(args):
     bindings = read_config(args.config)
     if not bindings:
@@ -664,6 +778,7 @@ def run_bridge(args):
     native_actions = read_native_actions(args.config)
     check_native_actions(bindings, native_actions)
     mapping = {item["scan"]: item["action"] for item in bindings.values()}
+    native_required = native_frames_required()
     lock = reader = writer = keymap_fd = None
     device = device_id = None
     router = None
@@ -676,6 +791,9 @@ def run_bridge(args):
             except BlockingIOError:
                 raise RuntimeError("An SF8008 bridge is already running. "
                                    "Use 'install' to switch, or 'run --dry-run'.") from None
+        print("SF8008 mapper: input mode %s" %
+              ("native (All-In-One profile)" if native_required else "legacy EV_KEY"),
+              flush=True)
 
         def apply_keymap():
             if args.dry_run or not KEYMAP.exists():
@@ -759,7 +877,10 @@ def run_bridge(args):
 
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
-        router = Router(mapping, emit)
+        if native_required:
+            router = NativeRouter(mapping, emit)
+        else:
+            router = Router(mapping, emit)
         queued = []
         last_scan_time = {}
         next_device_check = next_keymap_check = 0.0
@@ -796,17 +917,32 @@ def run_bridge(args):
                         events = []
                     for event in events:
                         (_, _, kind, code, value) = event
-                        if kind == EV_MSC and code == MSC_SCAN:
-                            scan = value & 0xFFFFFFFF
+                        if native_required:
                             t = time.monotonic()
-                            if scan in last_scan_time and t - last_scan_time[scan] < SCAN_DEDUP_WINDOW:
-                                continue
-                            last_scan_time[scan] = t
-                        queued.append((now, event))
-                while queued and now - queued[0][0] >= TRANSLATE_DELAY:
-                    _, (_, _, kind, code, value) = queued.pop(0)
-                    router.feed(kind, code, value, now)
-                router.flush(now)
+                            if kind == EV_MSC and code == MSC_SCAN:
+                                scan = value & 0xFFFFFFFF
+                                # Even duplicate/release scans reset the
+                                # profile GUI's post-scan ignore window.
+                                router.note_raw_scan(t)
+                                if scan in last_scan_time and t - last_scan_time[scan] < SCAN_DEDUP_WINDOW:
+                                    continue
+                                last_scan_time[scan] = t
+                            router.feed(kind, code, value, t)
+                        else:
+                            if kind == EV_MSC and code == MSC_SCAN:
+                                scan = value & 0xFFFFFFFF
+                                t = time.monotonic()
+                                if scan in last_scan_time and t - last_scan_time[scan] < SCAN_DEDUP_WINDOW:
+                                    continue
+                                last_scan_time[scan] = t
+                            queued.append((now, event))
+                if native_required:
+                    router.flush(time.monotonic())
+                else:
+                    while queued and now - queued[0][0] >= TRANSLATE_DELAY:
+                        _, (_, _, kind, code, value) = queued.pop(0)
+                        router.feed(kind, code, value, now)
+                    router.flush(now)
             except OSError as exc:
                 if exc.errno not in (errno.ENODEV, errno.ENOENT,
                                      errno.EINVAL, errno.EBADF):
