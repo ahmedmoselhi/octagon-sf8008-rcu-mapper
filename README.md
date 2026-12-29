@@ -100,6 +100,9 @@ python3 /etc/sf8008-remote-mapper.py uninstall
   key press translates to exactly one action.
 - Duplicate raw scan frames (same scan within `SCAN_DEDUP_WINDOW`, 0.1 s)
   are ignored at ingestion; each physical key press is translated once.
+- The EV_KEY keymap binder is disabled (rc.local hook removed, mapper's
+  `apply_keymap`/`keymap_ok` neutered). The GUI is expected to use only the
+  mapper's translated frames (one per physical key press).
 - `CONTEXT` is mapped to `OPERATION`, which is defined as `WEB:option` because
   no native IR command opens the Operation popup.
 - F1-F4 map to `RAW:0x69`-`RAW:0x72`. Downstream scripts can match the

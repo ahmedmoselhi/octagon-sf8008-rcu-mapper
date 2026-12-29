@@ -647,13 +647,8 @@ class Router:
 
 
 def keymap_ok(fd):
-    buf = bytearray(struct.pack(KEYMAP_FMT, 0, 4, 0, 0,
-                                struct.pack("=I", KEYMAP_SENTINEL_SCAN)))
-    try:
-        fcntl.ioctl(fd, 0x80284504, buf, True)
-    except OSError:
-        return False
-    return struct.unpack(KEYMAP_FMT, buf)[3] == KEYMAP_SENTINEL_KEY
+    # Keymap binder disabled.
+    return True
 
 
 def run_bridge(args):
@@ -677,14 +672,9 @@ def run_bridge(args):
                                    "Use 'install' to switch, or 'run --dry-run'.") from None
 
         def apply_keymap():
-            if args.dry_run or not KEYMAP.exists():
-                return
-            try:
-                subprocess.run([sys.executable, str(KEYMAP)], check=False,
-                               timeout=15)
-            except (OSError, subprocess.SubprocessError) as exc:
-                print("SF8008 mapper: keymap restore failed: %s" % exc,
-                      flush=True)
+            # Keymap binder disabled: the GUI uses only the mapper's
+            # translated frames (deduplicated to one per key press).
+            return
 
         def close_device():
             nonlocal reader, writer, keymap_fd
