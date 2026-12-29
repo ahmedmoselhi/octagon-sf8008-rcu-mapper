@@ -41,6 +41,12 @@ def apply():
             changes.append((scan,old))
             if ctl(0x80284504,scan)!=key:
                 raise RuntimeError('Verification failed for %08x'%scan)
+        # Clear any keycode mappings for translated (0x09D1xxxx) scans.
+        # The GUI must only see the raw EV_KEY path; translated frames
+        # emitted by the mapper must not become extra key presses.
+        for cmd in range(256):
+            scan=0x09d10000 | (cmd<<8) | (cmd^255)
+            ctl(0x40284504,scan,0)
         print('Mapped %d Octagon buttons on %s'%(len(KEYS),paths[0]))
     except Exception:
         for scan,old in reversed(changes):
