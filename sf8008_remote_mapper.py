@@ -603,6 +603,13 @@ class Router:
     def flush(self, now, force=False):
         if self.pending is not None and (force or now - self.pending_at >= 0.04):
             action = self.pending
+            # Very hard restriction: if this action was already emitted via
+            # an EV_KEY (i.e. it is active), do not emit it again for the
+            # same key press. Each physical key press must translate to
+            # exactly one action.
+            if action in set(self.active.values()):
+                self.pending = None
+                return
             self.pending = None
             self.emit(action, 1)
             self.emit(action, 0)

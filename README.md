@@ -95,6 +95,9 @@ python3 /etc/sf8008-remote-mapper.py uninstall
   EV_KEY codes; only the 39 raw Octagon scans are. This prevents the GUI from
   seeing the mapper's emitted frames as extra key presses (each physical
   RCU key acts exactly once).
+- Very hard restriction in the mapper: a pending action is never flushed
+  (emitted again) if it was already emitted via an EV_KEY. Each physical
+  key press translates to exactly one action.
 - `CONTEXT` is mapped to `OPERATION`, which is defined as `WEB:option` because
   no native IR command opens the Operation popup.
 - F1-F4 map to `RAW:0x69`-`RAW:0x72`. Downstream scripts can match the
